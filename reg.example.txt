@@ -1,0 +1,2 @@
+user1_demo@outlook.com|MatKhauGoc1|M.C536_BAY.0.U.DummyRefreshToken_1|9e5f94bc-e8a4-4e73-b8be-63364c29d753|extra_field
+user2_demo@outlook.com|MatKhauGoc2|M.C536_BAY.0.U.DummyRefreshToken_2|9e5f94bc-e8a4-4e73-b8be-63364c29d753|extra_field

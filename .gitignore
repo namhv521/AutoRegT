@@ -1,0 +1,10 @@
+data/
+__pycache__/
+*.py[cod]
+*.tmp
+.venv/
+venv/
+.env
+reg.txt
+proxies.txt
+*.xlsx

@@ -5,9 +5,12 @@ import socket
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 from proxy_relay import (
     LocalProxyRelay,
+    ProxyProviderError,
+    fetch_proxyxoay_proxy,
     parse_proxies_text,
     parse_proxy_line,
     rotate_next_proxy,
@@ -15,6 +18,32 @@ from proxy_relay import (
 
 
 class ProxyRelayTests(unittest.TestCase):
+    def test_fetches_proxyxoay_http_proxy_and_location_label(self):
+        response = Mock()
+        response.json.return_value = {
+            "status": 100,
+            "proxyhttp": "42.117.243.215:10836::",
+            "Nha Mang": "fpt",
+            "Vi Tri": "HaNoi1",
+        }
+        with patch("proxy_relay.requests.get", return_value=response) as get:
+            proxy, label = fetch_proxyxoay_proxy("private-key", province="0", whitelist="1.2.3.4")
+
+        self.assertEqual((proxy.host, proxy.port), ("42.117.243.215", 10836))
+        self.assertEqual(label, "http://42.117.243.215:10836 | FPT | HaNoi1")
+        self.assertEqual(get.call_args.kwargs["params"], {
+            "key": "private-key", "nhamang": "random", "tinhthanh": "0", "whitelist": "1.2.3.4",
+        })
+
+    def test_proxyxoay_api_error_does_not_expose_key(self):
+        response = Mock()
+        response.json.return_value = {"status": 102, "message": "key invalid"}
+        with patch("proxy_relay.requests.get", return_value=response), \
+                self.assertRaises(ProxyProviderError) as error:
+            fetch_proxyxoay_proxy("private-key")
+        self.assertNotIn("private-key", str(error.exception))
+        self.assertIn("102", str(error.exception))
+
     def test_parses_standard_proxy_formats_without_exposing_secrets_in_repr(self):
         p1 = parse_proxy_line("103.1.2.3:8080")
         self.assertEqual((p1.scheme, p1.host, p1.port, p1.username), ("http", "103.1.2.3", 8080, None))

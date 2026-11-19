@@ -45,6 +45,8 @@ from profile_manager import (
 from proxy_relay import (
     LocalProxyRelay,
     PROXY_BYPASS_DEFAULT,
+    ProxyProviderError,
+    fetch_proxyxoay_proxy,
     parse_proxies_text,
     rotate_next_proxy,
 )
@@ -114,6 +116,20 @@ class App:
         ttk.Button(proxy_actions, text="Lưu proxies.txt", command=self.save_proxy_file).pack(side="left", padx=6)
         self.proxy_status = tk.StringVar(value="Chưa cấu hình proxy")
         ttk.Label(proxy_actions, textvariable=self.proxy_status).pack(side="left", padx=4)
+
+        proxyxoay = ttk.Frame(proxy_box)
+        proxyxoay.pack(fill="x", pady=(6, 0))
+        ttk.Label(proxyxoay, text="ProxyXoay key:").pack(side="left")
+        self.proxyxoay_key_var = tk.StringVar()
+        ttk.Entry(proxyxoay, textvariable=self.proxyxoay_key_var, show="•", width=20).pack(side="left", padx=(4, 8))
+        ttk.Label(proxyxoay, text="Mã tỉnh:").pack(side="left")
+        self.proxyxoay_province_var = tk.StringVar(value="0")
+        ttk.Entry(proxyxoay, textvariable=self.proxyxoay_province_var, width=5).pack(side="left", padx=(4, 8))
+        ttk.Label(proxyxoay, text="Whitelist IPv4:").pack(side="left")
+        self.proxyxoay_whitelist_var = tk.StringVar()
+        ttk.Entry(proxyxoay, textvariable=self.proxyxoay_whitelist_var, width=14).pack(side="left", padx=(4, 8))
+        self.get_proxy_button = ttk.Button(proxyxoay, text="Get proxy", command=self.get_proxyxoay_preview)
+        self.get_proxy_button.pack(side="left")
 
         # Automation & Excel Control Panel
         auto_panel = ttk.LabelFrame(frame, text="Điều khiển Tự động Hàng loạt & Theo dõi Excel", padding=8)
@@ -329,6 +345,22 @@ class App:
             f"Đã lưu {len(proxies)} proxy vào proxies.txt." if proxies else "Đã xóa danh sách proxy (chạy trực tiếp)."
         )
 
+    def _proxyxoay_settings(self) -> tuple[str, str, str]:
+        return (
+            self.proxyxoay_key_var.get().strip(),
+            self.proxyxoay_province_var.get().strip() or "0",
+            self.proxyxoay_whitelist_var.get().strip(),
+        )
+
+    def get_proxyxoay_preview(self):
+        key, province, whitelist = self._proxyxoay_settings()
+        try:
+            _, label = fetch_proxyxoay_proxy(key, province, whitelist)
+        except ProxyProviderError as err:
+            messagebox.showerror("Không lấy được ProxyXoay", str(err), parent=self.root)
+            return
+        self.proxy_status.set(f"Đã lấy proxy mới: {label}")
+
     # ---------------- Table & Manual Controls ----------------
 
     def refresh(self):
@@ -495,7 +527,9 @@ class App:
         btn_state = "disabled" if busy else "normal"
         self.open_button.configure(state=btn_state)
         self.delete_button.configure(state=btn_state)
-        for attr in ("batch_button", "single_auto_button", "reopen_tiktok_button", "check_all_button", "check_one_button"):
+        for attr in (
+            "batch_button", "single_auto_button", "reopen_tiktok_button", "check_all_button", "check_one_button", "get_proxy_button"
+        ):
             if hasattr(self, attr):
                 getattr(self, attr).configure(state=btn_state)
         if hasattr(self, "stop_batch_button"):
@@ -653,16 +687,17 @@ class App:
         captcha_wait = max(30, int(self.captcha_wait_var.get() or 120))
 
         self._set_controls_busy(True, is_batch=batch)
+        proxyxoay_settings = self._proxyxoay_settings()
         threading.Thread(
             target=self._batch_worker,
-            args=(executable, batch, close_after, delay_sec, captcha_wait),
+            args=(executable, batch, close_after, delay_sec, captcha_wait, proxyxoay_settings),
             daemon=True,
         ).start()
 
     def _emit_ui(self, kind: str, payload=None):
         self.ui_events.put((kind, payload))
 
-    def _batch_worker(self, executable, batch: bool, close_after: bool, delay_sec: int, captcha_wait: int):
+    def _batch_worker(self, executable, batch: bool, close_after: bool, delay_sec: int, captcha_wait: int, proxyxoay_settings=None):
         reg_path = BASE / "reg.txt"
         proxy_path = BASE / "proxies.txt"
         registered_log = self.store.root / "registered.txt"
@@ -682,13 +717,17 @@ class App:
                 self._emit_ui("batch_error", f"Dừng do dòng đầu reg.txt không hợp lệ: {err}")
                 return
 
+            key, province, whitelist = proxyxoay_settings or ("", "0", "")
             try:
-                proxy_cfg = rotate_next_proxy(proxy_path)
-            except Exception as err:
-                self._emit_ui("batch_error", f"Dừng do lỗi đọc proxies.txt: {err}")
+                if key:
+                    proxy_cfg, proxy_label = fetch_proxyxoay_proxy(key, province, whitelist)
+                else:
+                    proxy_cfg = rotate_next_proxy(proxy_path)
+                    proxy_label = proxy_cfg.display_label if proxy_cfg is not None else "Trực tiếp (Không proxy)"
+            except (ProxyProviderError, ValueError, OSError) as err:
+                source = "ProxyXoay" if key else "proxies.txt"
+                self._emit_ui("batch_error", f"Dừng do lỗi lấy proxy {source}: {err}")
                 return
-
-            proxy_label = proxy_cfg.display_label if proxy_cfg is not None else "Trực tiếp (Không proxy)"
             self._emit_ui("ensure_account", account.email)
             time.sleep(0.15)
 

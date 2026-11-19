@@ -13,9 +13,16 @@ import tempfile
 import threading
 from urllib.parse import unquote, urlsplit
 
+import requests
+
 
 HOST_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$|^\[[0-9a-fA-F:]+\]$")
 PROXY_BYPASS_DEFAULT = "127.0.0.1;localhost;socialautopro.com;*.socialautopro.com"
+PROXYXOAY_API_URL = "https://proxyxoay.shop/api/get.php"
+
+
+class ProxyProviderError(RuntimeError):
+    """Safe error returned by an external proxy provider."""
 
 
 @dataclass(frozen=True)
@@ -149,6 +156,38 @@ def rotate_next_proxy(path: Path) -> ProxyConfig | None:
         rotated = nonblank[1:] + [nonblank[0]]
         atomic_write_lines(path, rotated)
     return selected
+
+
+def fetch_proxyxoay_proxy(key: str, province: str = "0", whitelist: str = "") -> tuple[ProxyConfig, str]:
+    """Fetch one random HTTP proxy from proxyxoay.shop without exposing the API key."""
+    if not key.strip():
+        raise ProxyProviderError("Chưa nhập key ProxyXoay.")
+    params = {
+        "key": key.strip(),
+        "nhamang": "random",
+        "tinhthanh": province.strip() or "0",
+        "whitelist": whitelist.strip(),
+    }
+    try:
+        response = requests.get(PROXYXOAY_API_URL, params=params, timeout=20)
+        data = response.json()
+    except (requests.RequestException, ValueError) as err:
+        raise ProxyProviderError(f"Không lấy được proxy từ ProxyXoay ({type(err).__name__}).") from err
+
+    status = data.get("status") if isinstance(data, dict) else None
+    if status != 100:
+        message = data.get("message", "Không có mô tả.") if isinstance(data, dict) else "Phản hồi không hợp lệ."
+        raise ProxyProviderError(f"ProxyXoay trả status={status}: {message}")
+
+    raw_proxy = re.sub(r"::\s*$", "", str(data.get("proxyhttp", "")).strip())
+    try:
+        proxy = parse_proxy_line(raw_proxy)
+    except ValueError as err:
+        raise ProxyProviderError("ProxyXoay trả về proxy HTTP không hợp lệ.") from err
+
+    carrier = str(data.get("Nha Mang", "Không rõ")).strip().upper() or "Không rõ"
+    location = str(data.get("Vi Tri", "Không rõ")).strip() or "Không rõ"
+    return proxy, f"{proxy.display_label} | {carrier} | {location}"
 
 
 async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

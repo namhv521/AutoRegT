@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 import random
 import re
+import string
 import time
 from urllib.parse import urlsplit
 
@@ -46,13 +47,11 @@ def random_birthday():
     return date(year, month, day)
 
 
-def generate_candidate_username(email: str) -> str:
-    prefix = re.sub(r"[^a-z0-9]", "", email.split("@", 1)[0].lower())
-    if not prefix or not prefix[0].isalpha():
-        prefix = "ttuser" + prefix
-    prefix = prefix[:12]
-    suffix = random.randint(10000, 99999)
-    return f"{prefix}_{suffix}"
+def generate_candidate_username(email: str = "") -> str:
+    """Create a TikTok username as ``username`` plus eight random alphanumeric characters."""
+    del email
+    suffix = "".join(random.choices(string.ascii_letters + string.digits, k=8))
+    return f"username{suffix}"
 
 
 def dismiss_cookie_banner(page):
@@ -409,7 +408,7 @@ def _try_click_skip_username(page) -> bool:
         return False
 
 
-def _try_fill_username_and_signup(page, email: str) -> str | None:
+def _try_fill_username_and_signup(page) -> str | None:
     """Fill a generated username and click Sign up if username input is present."""
     selectors = (
         'input[name="username"]',
@@ -425,7 +424,7 @@ def _try_fill_username_and_signup(page, email: str) -> str | None:
     if username_input is None:
         return None
 
-    candidate = generate_candidate_username(email)
+    candidate = generate_candidate_username()
     username_input.fill(candidate, timeout=10000)
     page.wait_for_timeout(1500)
 
@@ -444,16 +443,50 @@ def _try_fill_username_and_signup(page, email: str) -> str | None:
     return None
 
 
-def complete_username_and_verify(page, email: str, on_progress=None, timeout=50, verification_timeout=120) -> tuple[str, bool]:
-    """Handle post-Next verification, Skip/Create username step, and verify logged-in state."""
+def browse_tiktok_feed(page, on_progress=None) -> int:
+    """Wait for the new account to load, then browse a few videos with human-paced pauses."""
+    def report(message):
+        if on_progress is not None:
+            on_progress(message)
+
+    report("Đã vào TikTok. Đang chờ 15 giây trước khi lướt video...")
+    page.wait_for_timeout(15000)
+    scroll_count = random.randint(3, 5)
+    report(f"Đang lướt {scroll_count} video ngẫu nhiên...")
+    for index in range(scroll_count):
+        page.mouse.wheel(0, random.randint(650, 1000))
+        wait_seconds = random.randint(10, 18)
+        report(f"Đã lướt video {index + 1}/{scroll_count}; chờ {wait_seconds} giây...")
+        page.wait_for_timeout(wait_seconds * 1000)
+    return scroll_count
+
+
+def _is_username_step_visible(page) -> bool:
+    """Return whether TikTok is showing its editable Create username input."""
+    selectors = (
+        'input[name="username"]',
+        'input[placeholder*="Username" i]',
+        'input[placeholder*="Tên người dùng" i]',
+    )
+    try:
+        for selector in selectors:
+            field = page.locator(selector)
+            if field.count() > 0 and field.first.is_visible():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def complete_username_and_verify(page, email: str, on_progress=None, timeout=300, verification_timeout=120) -> tuple[str, bool]:
+    """Automatically create a username, submit signup, verify login, and browse the feed."""
     def report(message):
         if on_progress is not None:
             on_progress(message)
 
     report("Đang kiểm tra bước tạo Username / xác nhận tài khoản sau khi bấm Next...")
     deadline = time.monotonic() + timeout
-    username_action_done = False
-    chosen_username = ""
+    username_submitted = False
 
     while time.monotonic() < deadline:
         if wait_if_verification_modal(page, on_progress=report, timeout=verification_timeout):
@@ -464,26 +497,19 @@ def complete_username_and_verify(page, email: str, on_progress=None, timeout=50,
         if has_authenticated_session(page) or _left_signup_page(page):
             report("Đã xác nhận phiên đăng nhập TikTok! Đang lấy @username...")
             page.wait_for_timeout(1500)
-            extracted = extract_logged_in_username(page) or chosen_username
+            extracted = extract_logged_in_username(page)
+            browse_tiktok_feed(page, on_progress=report)
             return extracted, True
 
-        if not username_action_done:
-            if _try_click_skip_username(page):
-                username_action_done = True
-                report("Đã bấm Skip (Bỏ qua) ở màn hình tạo Username. Đang chờ vào trang chủ...")
-                deadline = max(deadline, time.monotonic() + 25)
-                page.wait_for_timeout(1500)
-                continue
-
-            generated = _try_fill_username_and_signup(page, email)
+        if not username_submitted:
+            generated = _try_fill_username_and_signup(page)
             if generated:
-                username_action_done = True
-                chosen_username = generated
-                report(f"Không có nút Skip — đã tự điền username {generated} và bấm Sign up...")
+                username_submitted = True
+                report(f"Đã tự điền username {generated} và bấm Sign up/Đăng ký...")
                 deadline = max(deadline, time.monotonic() + 25)
                 page.wait_for_timeout(1500)
                 continue
-
+        else:
             blocking = detect_blocking_form_error(page)
             if blocking:
                 raise SignupCompletionError(blocking)
@@ -491,11 +517,12 @@ def complete_username_and_verify(page, email: str, on_progress=None, timeout=50,
         page.wait_for_timeout(700)
 
     if has_authenticated_session(page) or _left_signup_page(page):
-        extracted = extract_logged_in_username(page) or chosen_username
+        extracted = extract_logged_in_username(page)
+        browse_tiktok_feed(page, on_progress=report)
         return extracted, True
 
     raise SignupCompletionError(
-        "Chưa xác nhận đăng ký hoàn tất sau khi bấm Next. Kiểm tra CAPTCHA hoặc lỗi trên trang TikTok."
+        "Chưa xác nhận đăng ký hoàn tất sau khi tự tạo Username. Kiểm tra CAPTCHA hoặc lỗi trên TikTok."
     )
 
 

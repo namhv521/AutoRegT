@@ -29,13 +29,16 @@
   * Bấm **Send code**, nhận diện đồng hồ đếm ngược thông minh để chuyển ngay sang bước lấy mã mà không phải chờ hết 60 giây.
   * Tự mở tab tạm đọc thư Hotmail/Outlook OAuth qua **Server V2** (`https://socialautopro.com/tools/hotmail-oauth`), hỗ trợ thử lại (retry polling) và ưu tiên lọc đúng thư xác minh của TikTok để trích xuất mã OTP 6 số.
   * Đóng tab đọc mail, điền mã 6 số vào TikTok, bấm **Next**.
-  * Tự động xử lý màn hình đặt **Username** (`Create username`): ưu tiên bấm **Skip (Bỏ qua)** để nhận ID mặc định; nếu giao diện không có nút Skip thì tự sinh username hợp lệ và bấm **Sign up**.
+   * Khi đến màn hình đặt **Username** (`Create username`), chương trình tự tạo username theo mẫu `username` + 8 ký tự chữ/số ngẫu nhiên, điền vào ô và bấm **Sign up**.
+   * Sau khi xác nhận đã vào TikTok, chương trình chờ 15 giây rồi lướt ngẫu nhiên 3–5 video; mỗi lần lướt chờ 10–18 giây.
   * Xác nhận phiên đăng nhập thực tế (cookie phiên / điều hướng trang chủ) và trích xuất chính xác `@username` vừa tạo.
 * **Chạy tự động hàng loạt (Batch Mode)**:
   * Tự động lặp qua toàn bộ danh sách tài khoản trong `reg.txt`.
   * Sau khi hoàn tất mỗi tài khoản: **đóng sạch cửa sổ Chrome của profile vừa chạy** (giải phóng RAM và lưu toàn bộ cookie xuống ổ cứng, không đụng chạm tới cửa sổ Chrome cá nhân đang mở của bạn), cắt dòng vừa chạy khỏi `reg.txt`, nghỉ theo số giây cấu hình rồi tự mở Chrome profile mới + Proxy mới cho tài khoản tiếp theo.
 * **Hỗ trợ Proxy đa định dạng & Local Auth Relay**:
   * Nhận đầy đủ các định dạng `ip:port`, `ip:port:user:pass`, `http://...`, `https://...`, `socks5://...`.
+   * Hỗ trợ **ProxyXoay**: nhập key, mã tỉnh/thành (`0` là ngẫu nhiên) và whitelist IPv4 rồi bấm **Get proxy** để kiểm tra. Khi key được nhập, mỗi lần mở Chrome cho một tài khoản, ứng dụng gọi API ProxyXoay đúng một lần với `nhamang=random` để dùng proxy mới.
+   * Excel lưu proxy kèm nhà mạng và vị trí, ví dụ: `http://42.117.243.215:10836 | FPT | HaNoi1`.
   * Với proxy có `username:password`, công cụ tự khởi chạy cổng trung chuyển cục bộ (`127.0.0.1`) để tự chèn xác thực — **loại bỏ hoàn toàn popup hỏi mật khẩu proxy của Chrome**.
   * Tự động bỏ qua proxy (`--proxy-bypass-list`) cho tên miền đọc mail `socialautopro.com` để tốc độ lấy mã OTP luôn nhanh và ổn định.
 * **Quản lý bằng file Excel (`.xlsx`) & Kiểm tra Live/Die**:
@@ -53,9 +56,9 @@ flowchart TD
     C --> D["Bấm Send code & Kiểm tra đồng hồ đếm ngược (Tạm dừng nếu có CAPTCHA)"]
     D --> E["Mở tab tạm Server V2 đọc thư TikTok (Tự thử lại tối đa 3 lần) -> Lấy OTP 6 số"]
     E --> F["Đóng tab mail -> Điền OTP 6 số -> Bấm Next"]
-    F --> G["Xử lý màn hình Username: Bấm Skip hoặc tự điền Username + Sign up"]
-    G --> H["Xác nhận phiên đăng nhập & Trích xuất @username"]
-    H --> I["Đóng cửa sổ Chrome của profile hiện tại + Xóa dòng đã chạy khỏi reg.txt"]
+    F --> G["Tạo username + 8 ký tự ngẫu nhiên, điền và bấm Sign up"]
+    G --> H["Xác nhận đăng nhập, chờ 15s và lướt 3–5 video"]
+    H --> I["Trích xuất @username, đóng Chrome profile + Xóa dòng đã chạy"]
     I --> J["Lưu registered.txt / failed.txt & Cập nhật bảng màu Excel (.xlsx)"]
     J --> K{"Còn tài khoản trong reg.txt?"}
     K -- "Còn" --> A

@@ -37,42 +37,41 @@ class BatchWorkflowTests(unittest.TestCase):
             ticks = automation.send_code_fast(page, timeout=10)
         self.assertEqual(ticks, (60, 59))
 
-    def test_complete_username_clicks_skip_and_extracts_username(self):
-        page = Mock(url="https://www.tiktok.com/signup/create-username")
-        state = {"skipped": False}
+    def test_generates_username_prefix_with_eight_alphanumeric_characters(self):
+        username = automation.generate_candidate_username("user@example.com")
 
-        def fake_skip(_p):
-            state["skipped"] = True
-            return True
+        self.assertRegex(username, r"^username[A-Za-z0-9]{8}$")
+
+    def test_browse_feed_waits_then_scrolls_random_number_of_times(self):
+        page = Mock()
+        progress = Mock()
+
+        with patch.object(automation.random, "randint", side_effect=[3, 700, 10, 800, 18, 900, 14]):
+            scroll_count = automation.browse_tiktok_feed(page, on_progress=progress)
+
+        self.assertEqual(scroll_count, 3)
+        self.assertEqual(page.wait_for_timeout.call_args_list[0].args, (15000,))
+        self.assertEqual(page.mouse.wheel.call_count, 3)
+        self.assertEqual([call.args for call in page.wait_for_timeout.call_args_list[1:]], [(10000,), (18000,), (14000,)])
+        self.assertTrue(any("lướt 3 video" in call.args[0] for call in progress.call_args_list))
+
+    def test_complete_username_fills_generated_username_and_extracts_username(self):
+        page = Mock(url="https://www.tiktok.com/signup/create-username")
+        progress = Mock()
 
         with patch.object(automation, "wait_if_verification_modal", return_value=False), \
                 patch.object(automation, "dismiss_cookie_banner"), \
-                patch.object(automation, "has_authenticated_session", side_effect=lambda _p: state["skipped"]), \
-                patch.object(automation, "_try_click_skip_username", side_effect=fake_skip), \
+                patch.object(automation, "has_authenticated_session", side_effect=[False, True]), \
+                patch.object(automation, "_try_fill_username_and_signup", return_value="@usernameAb12Cd34") as signup, \
+                patch.object(automation, "browse_tiktok_feed") as browse, \
                 patch.object(automation, "extract_logged_in_username", return_value="@auto_tt_99"):
-            username, ok = automation.complete_username_and_verify(page, "user@example.com", timeout=5)
+            username, ok = automation.complete_username_and_verify(page, "user@example.com", on_progress=progress, timeout=5)
 
         self.assertTrue(ok)
         self.assertEqual(username, "@auto_tt_99")
-
-    def test_complete_username_falls_back_to_generated_username_when_no_skip(self):
-        page = Mock(url="https://www.tiktok.com/signup/create-username")
-        state = {"signed_up": False}
-
-        def fake_fill(_p, _email):
-            state["signed_up"] = True
-            return "@gen_user_12345"
-
-        with patch.object(automation, "wait_if_verification_modal", return_value=False), \
-                patch.object(automation, "dismiss_cookie_banner"), \
-                patch.object(automation, "has_authenticated_session", side_effect=lambda _p: state["signed_up"]), \
-                patch.object(automation, "_try_click_skip_username", return_value=False), \
-                patch.object(automation, "_try_fill_username_and_signup", side_effect=fake_fill), \
-                patch.object(automation, "extract_logged_in_username", return_value=""):
-            username, ok = automation.complete_username_and_verify(page, "user@example.com", timeout=5)
-
-        self.assertTrue(ok)
-        self.assertEqual(username, "@gen_user_12345")
+        signup.assert_called_once_with(page)
+        browse.assert_called_once_with(page, on_progress=progress)
+        self.assertTrue(any("đã tự điền username" in call.args[0] for call in progress.call_args_list))
 
     def test_smart_mail_reader_retries_and_prefers_tiktok_message(self):
         mail_page = Mock()
@@ -158,6 +157,7 @@ class BatchWorkflowTests(unittest.TestCase):
             self.assertIn("acc2@example.com|Pass2|tok2", (app.store.root / "failed.txt").read_text("utf-8"))
 
             self.assertEqual(app.tracker.get("acc1@example.com")["live_status"], LIVE_NEW)
+            self.assertEqual(app.tracker.get("acc1@example.com")["proxy"], "http://10.0.0.1:8001")
             self.assertEqual(app.tracker.get("acc2@example.com")["live_status"], STATUS_REG_FAILED)
             self.assertTrue(app.tracker.excel_path.is_file())
 

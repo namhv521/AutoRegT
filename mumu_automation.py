@@ -1846,6 +1846,7 @@ class MuMuController:
         url: str = TIKTOK_SIGNUP_URL,
         *,
         package_name: str | None = None,
+        wait_before_navigate: float = 10.0,
         on_progress=None,
     ) -> str:
         """Open Chrome in Incognito (ẩn danh) mode inside MuMuPlayer and navigate to ``url``."""
@@ -1940,6 +1941,16 @@ class MuMuController:
 
         if url_rect is None:
             raise MuMuError("Đã mở Chrome ẩn danh nhưng không tìm thấy thanh địa chỉ (url_bar) để vào TikTok.")
+
+        if wait_before_navigate > 0:
+            if on_progress:
+                on_progress(
+                    f"Đã mở chế độ ẩn danh (Incognito) Chrome. Chờ {wait_before_navigate:g}s rồi mới nhập địa chỉ {url}..."
+                )
+            time.sleep(wait_before_navigate)
+            _, refreshed_url_rect, _, _, _, _ = _inspect_chrome_bar(self.dump_ui_xml(serial))
+            if refreshed_url_rect is not None:
+                url_rect = refreshed_url_rect
 
         target_host = ""
         host_m = re.search(r"https?://(?:www\.)?([^/]+)", url, re.IGNORECASE)

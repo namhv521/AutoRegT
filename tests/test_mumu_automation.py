@@ -1018,8 +1018,9 @@ class MuMuAutomationTests(unittest.TestCase):
             "<node resource-id='com.android.chromium:id/url_bar' text='www.tiktok.com/signup' bounds='[232,54][692,154]' />"
             "</hierarchy>"
         )
-        dumps = [incognito_bar_xml, incognito_bar_xml, navigated_xml]
+        dumps = [incognito_bar_xml, incognito_bar_xml, incognito_bar_xml, navigated_xml]
         typed = []
+        events = []
 
         def fake_adb(serial, *args, timeout=120):
             adb_calls.append(args)
@@ -1027,15 +1028,24 @@ class MuMuAutomationTests(unittest.TestCase):
                 return Mock(returncode=0, stdout="package:com.android.chromium\n", stderr="")
             return Mock(returncode=0, stdout="Starting: Intent {}\n", stderr="")
 
+        def fake_sleep(sec):
+            events.append(("sleep", sec))
+
+        def fake_type(s, t):
+            typed.append(t)
+            events.append(("type", t))
+
         with patch.object(ctrl, "_adb", side_effect=fake_adb), \
                 patch.object(ctrl, "dismiss_chrome_first_run_if_needed", return_value=False), \
                 patch.object(ctrl, "dump_ui_xml", side_effect=dumps), \
-                patch.object(ctrl, "_input_text_adb", side_effect=lambda s, t: typed.append(t)), \
-                patch.object(mumu.time, "sleep"):
+                patch.object(ctrl, "_input_text_adb", side_effect=fake_type), \
+                patch.object(mumu.time, "sleep", side_effect=fake_sleep):
             pkg = ctrl.open_chrome_url("127.0.0.1:16384", mumu.TIKTOK_SIGNUP_URL, incognito=True)
 
         self.assertEqual(pkg, "com.android.chromium")
         self.assertEqual(typed, [mumu.TIKTOK_SIGNUP_URL])
+        self.assertIn(("sleep", 10.0), events)
+        self.assertLess(events.index(("sleep", 10.0)), events.index(("type", mumu.TIKTOK_SIGNUP_URL)))
         self.assertTrue(
             any(
                 args[:4] == ("shell", "am", "start", "-n")

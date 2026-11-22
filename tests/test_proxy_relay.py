@@ -44,6 +44,18 @@ class ProxyRelayTests(unittest.TestCase):
         self.assertNotIn("private-key", str(error.exception))
         self.assertIn("102", str(error.exception))
 
+    def test_proxyxoay_retries_until_new_ip_is_ready(self):
+        waiting = Mock()
+        waiting.json.return_value = {"status": 101, "message": "vui long doi 5s"}
+        ready = Mock()
+        ready.json.return_value = {"status": 100, "proxyhttp": "1.2.3.4:10000::", "Nha Mang": "vnpt", "Vi Tri": "LangSon"}
+        sleeps = []
+        with patch("proxy_relay.requests.get", side_effect=[waiting, ready]):
+            proxy, label = fetch_proxyxoay_proxy("k", "20", retries=3, sleep=sleeps.append)
+        self.assertEqual((proxy.host, proxy.port), ("1.2.3.4", 10000))
+        self.assertEqual(sleeps, [6])
+        self.assertIn("LangSon", label)
+
     def test_parses_standard_proxy_formats_without_exposing_secrets_in_repr(self):
         p1 = parse_proxy_line("103.1.2.3:8080")
         self.assertEqual((p1.scheme, p1.host, p1.port, p1.username), ("http", "103.1.2.3", 8080, None))

@@ -36,3 +36,19 @@ class SendCodeTests(unittest.TestCase):
     def test_increasing_timer_is_not_accepted(self):
         with self.assertRaises(automation.SendCodeError):
             self.run_countdown(['59s', '60s', '1s'])
+
+    def test_fast_sender_waits_for_send_code_button_to_be_enabled_before_clicking(self):
+        page = Mock()
+        button = page.locator.return_value
+        button.is_enabled.side_effect = [False, False, True]
+        button.inner_text.side_effect = ['Resend code (60s)', 'Resend code (59s)']
+
+        with patch.object(automation, 'wait_if_verification_modal', return_value=False), \
+                patch.object(automation, 'detect_blocking_form_error', return_value=None), \
+                patch.object(automation.time, 'monotonic', side_effect=range(100)):
+            result = automation.send_code_fast(page, timeout=10)
+
+        self.assertEqual(result, (60, 59))
+        self.assertEqual(button.is_enabled.call_count, 3)
+        self.assertEqual(button.click.call_count, 1)
+        self.assertEqual(page.wait_for_timeout.call_args_list[1].args, (500,))

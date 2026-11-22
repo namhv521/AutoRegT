@@ -158,8 +158,22 @@ def rotate_next_proxy(path: Path) -> ProxyConfig | None:
     return selected
 
 
-def fetch_proxyxoay_proxy(key: str, province: str = "0", whitelist: str = "") -> tuple[ProxyConfig, str]:
-    """Fetch one random HTTP proxy from proxyxoay.shop without exposing the API key."""
+def fetch_proxyxoay_proxy(
+    key: str,
+    province: str = "0",
+    whitelist: str = "",
+    retries: int = 0,
+    sleep=None,
+) -> tuple[ProxyConfig, str]:
+    """Fetch one HTTP proxy (new IP) from proxyxoay.shop without exposing the API key.
+
+    When ``retries`` > 0, non-100 responses (e.g. 101/102 while the IP is still
+    rotating) are retried after waiting the number of seconds the API mentions
+    (capped at 60s, default 10s).
+    """
+    import time as _time
+
+    sleep = sleep or _time.sleep
     if not key.strip():
         raise ProxyProviderError("Chưa nhập key ProxyXoay.")
     params = {
@@ -168,26 +182,36 @@ def fetch_proxyxoay_proxy(key: str, province: str = "0", whitelist: str = "") ->
         "tinhthanh": province.strip() or "0",
         "whitelist": whitelist.strip(),
     }
-    try:
-        response = requests.get(PROXYXOAY_API_URL, params=params, timeout=20)
-        data = response.json()
-    except (requests.RequestException, ValueError) as err:
-        raise ProxyProviderError(f"Không lấy được proxy từ ProxyXoay ({type(err).__name__}).") from err
 
-    status = data.get("status") if isinstance(data, dict) else None
-    if status != 100:
-        message = data.get("message", "Không có mô tả.") if isinstance(data, dict) else "Phản hồi không hợp lệ."
-        raise ProxyProviderError(f"ProxyXoay trả status={status}: {message}")
+    last_error = None
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(PROXYXOAY_API_URL, params=params, timeout=20)
+            data = response.json()
+        except (requests.RequestException, ValueError) as err:
+            last_error = ProxyProviderError(f"Không lấy được proxy từ ProxyXoay ({type(err).__name__}).")
+            last_error.__cause__ = err
+            wait_s = 10
+        else:
+            status = data.get("status") if isinstance(data, dict) else None
+            if status == 100:
+                raw_proxy = re.sub(r":+\s*$", "", str(data.get("proxyhttp", "")).strip())
+                try:
+                    proxy = parse_proxy_line(raw_proxy)
+                except ValueError as err:
+                    raise ProxyProviderError("ProxyXoay trả về proxy HTTP không hợp lệ.") from err
+                carrier = str(data.get("Nha Mang", "Không rõ")).strip().upper() or "Không rõ"
+                location = str(data.get("Vi Tri", "Không rõ")).strip() or "Không rõ"
+                return proxy, f"{proxy.display_label} | {carrier} | {location}"
 
-    raw_proxy = re.sub(r"::\s*$", "", str(data.get("proxyhttp", "")).strip())
-    try:
-        proxy = parse_proxy_line(raw_proxy)
-    except ValueError as err:
-        raise ProxyProviderError("ProxyXoay trả về proxy HTTP không hợp lệ.") from err
-
-    carrier = str(data.get("Nha Mang", "Không rõ")).strip().upper() or "Không rõ"
-    location = str(data.get("Vi Tri", "Không rõ")).strip() or "Không rõ"
-    return proxy, f"{proxy.display_label} | {carrier} | {location}"
+            message = data.get("message", "Không có mô tả.") if isinstance(data, dict) else "Phản hồi không hợp lệ."
+            message = str(message).replace(key.strip(), "***")
+            last_error = ProxyProviderError(f"ProxyXoay trả status={status}: {message}")
+            match = re.search(r"(\d+)\s*s", message)
+            wait_s = int(match.group(1)) + 1 if match else 10
+        if attempt < retries:
+            sleep(min(max(wait_s, 3), 60))
+    raise last_error
 
 
 async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

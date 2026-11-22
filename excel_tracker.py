@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 from urllib.parse import quote
 
 import openpyxl
@@ -28,6 +29,9 @@ HEADERS = (
     "Trạng thái sống/chết",
     "Lần kiểm tra cuối",
     "Ghi chú",
+    "Dòng reg.txt (đầy đủ)",
+    "Giai đoạn / Log cuối",
+    "Dùng lại được?",
 )
 
 LIVE_NEW = "Mới tạo (Live)"
@@ -50,7 +54,7 @@ WARN_FONT = Font(color="854D0E", bold=True, name="Segoe UI", size=10)
 
 BODY_FONT = Font(name="Segoe UI", size=10)
 
-COLUMN_WIDTHS = (20, 32, 20, 20, 36, 14, 26, 34, 16, 20, 20, 38)
+COLUMN_WIDTHS = (20, 32, 20, 20, 36, 14, 26, 34, 16, 20, 20, 38, 70, 52, 30)
 
 
 def now_text() -> str:
@@ -79,6 +83,8 @@ class AccountTracker:
         self.json_path = self.data_dir / "tracker_records.json"
         self.excel_path = Path(excel_path) if excel_path is not None else (self.data_dir / "accounts_tracker.xlsx")
         self.records: dict[str, dict] = {}
+        # Stage updates come from the batch worker thread while the UI thread reads/writes too.
+        self._lock = threading.RLock()
         self._load()
 
     def _load(self) -> None:
@@ -91,10 +97,13 @@ class AccountTracker:
                     self.records[item["email"].lower()] = dict(item)
 
     def get(self, email: str) -> dict | None:
-        return self.records.get(email.strip().lower())
+        with self._lock:
+            item = self.records.get(email.strip().lower())
+            return dict(item) if item is not None else None
 
     def all_records(self) -> list[dict]:
-        return list(self.records.values())
+        with self._lock:
+            return [dict(item) for item in self.records.values()]
 
     def upsert(
         self,
@@ -109,12 +118,49 @@ class AccountTracker:
         live_status: str | None = None,
         checked_at: str | None = None,
         note: str | None = None,
+        reg_line: str | None = None,
+        stage: str | None = None,
+        reusable: str | None = None,
     ) -> tuple[dict, bool]:
         """Insert or update an account record and sync to Excel.
 
         Returns (record, excel_synced_ok). If Excel is locked by another program,
         JSON state is still saved safely and excel_synced_ok is False.
         """
+        with self._lock:
+            return self._upsert_locked(
+                email,
+                tiktok_password=tiktok_password,
+                username=username,
+                birthday=birthday,
+                proxy=proxy,
+                profile_id=profile_id,
+                reg_result=reg_result,
+                live_status=live_status,
+                checked_at=checked_at,
+                note=note,
+                reg_line=reg_line,
+                stage=stage,
+                reusable=reusable,
+            )
+
+    def _upsert_locked(
+        self,
+        email: str,
+        *,
+        tiktok_password,
+        username,
+        birthday,
+        proxy,
+        profile_id,
+        reg_result,
+        live_status,
+        checked_at,
+        note,
+        reg_line,
+        stage,
+        reusable,
+    ) -> tuple[dict, bool]:
         key = email.strip().lower()
         current = dict(
             self.records.get(
@@ -131,6 +177,9 @@ class AccountTracker:
                     "live_status": STATUS_UNKNOWN,
                     "last_checked": "",
                     "note": "",
+                    "reg_line": "",
+                    "stage": "",
+                    "reusable": "",
                 },
             )
         )
@@ -152,6 +201,12 @@ class AccountTracker:
             current["last_checked"] = checked_at
         if note is not None:
             current["note"] = note
+        if reg_line is not None:
+            current["reg_line"] = reg_line
+        if stage is not None:
+            current["stage"] = stage
+        if reusable is not None:
+            current["reusable"] = reusable
 
         self.records[key] = current
         self._save_json()
@@ -160,11 +215,12 @@ class AccountTracker:
 
     def remove(self, email: str) -> bool:
         key = email.strip().lower()
-        if key in self.records:
-            del self.records[key]
-            self._save_json()
-            return self.export_excel()
-        return True
+        with self._lock:
+            if key in self.records:
+                del self.records[key]
+                self._save_json()
+                return self.export_excel()
+            return True
 
     def _save_json(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -185,6 +241,10 @@ class AccountTracker:
 
     def export_excel(self) -> bool:
         """Write formatted .xlsx file atomically. Returns False if locked by Excel."""
+        with self._lock:
+            return self._export_excel_locked()
+
+    def _export_excel_locked(self) -> bool:
         self.excel_path.parent.mkdir(parents=True, exist_ok=True)
         workbook = openpyxl.Workbook()
         sheet = workbook.active
@@ -217,6 +277,9 @@ class AccountTracker:
                 live_text,
                 item.get("last_checked", ""),
                 item.get("note", ""),
+                item.get("reg_line", ""),
+                item.get("stage", ""),
+                item.get("reusable", ""),
             ]
             sheet.append(row_values)
             for col_idx in range(1, len(HEADERS) + 1):

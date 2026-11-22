@@ -8,6 +8,15 @@ import birthday_automation as automation
 
 
 class BirthdayTests(unittest.TestCase):
+    def test_waits_random_two_to_five_seconds_between_form_actions(self):
+        page = Mock()
+        with patch.object(automation.random, "randint", return_value=4) as randint:
+            delay_seconds = automation.wait_between_form_actions(page)
+
+        self.assertEqual(delay_seconds, 4)
+        randint.assert_called_once_with(2, 5)
+        page.wait_for_timeout.assert_called_once_with(4000)
+
     def test_random_birthday_includes_both_ends_of_each_range(self):
         for values, expected in (((1, 1, 1990), date(1990, 1, 1)),
                                  ((3, 20, 2005), date(2005, 3, 20))):
@@ -30,8 +39,10 @@ class BirthdayTests(unittest.TestCase):
         day.get_by_role.return_value.get_attribute.return_value = "true"
         year.get_by_role.return_value.get_attribute.return_value = "true"
         birthday = date(2005, 3, 20)
-        self.assertEqual(automation.select_birthday(page, birthday), birthday)
+        with patch.object(automation, "wait_between_form_actions") as wait:
+            self.assertEqual(automation.select_birthday(page, birthday), birthday)
         self.assertEqual(events, ["month", "day", "year"])
+        self.assertEqual(wait.call_count, 3)
         month.get_by_role.return_value.nth.assert_called_once_with(2)
         day.get_by_role.assert_called_once_with("option", name="20", exact=True, include_hidden=True)
         year.get_by_role.assert_called_once_with("option", name="2005", exact=True, include_hidden=True)
@@ -70,6 +81,22 @@ class BirthdayTests(unittest.TestCase):
         browser = Mock(contexts=[Mock(pages=[page])])
         self.assertIs(automation.signup_page(browser), page)
         browser.contexts[0].new_page.assert_not_called()
+
+    def test_reuses_initial_tab_waits_two_seconds_then_navigates_to_signup_url(self):
+        page = Mock(url="chrome://newtab/")
+        browser = Mock(contexts=[Mock(pages=[page])])
+        events = Mock()
+        events.attach_mock(page.bring_to_front, "front")
+        events.attach_mock(page.wait_for_timeout, "wait")
+        events.attach_mock(page.goto, "goto")
+
+        result = automation.signup_page(browser)
+
+        self.assertIs(result, page)
+        browser.contexts[0].new_page.assert_not_called()
+        self.assertEqual([c[0] for c in events.mock_calls], ["front", "wait", "goto"])
+        page.wait_for_timeout.assert_called_once_with(2000)
+        page.goto.assert_called_once_with(automation.SIGNUP_URL, wait_until="domcontentloaded", timeout=45000)
 
     def test_manual_mode_fills_selected_email_without_password_or_sending_code(self):
         page = Mock()

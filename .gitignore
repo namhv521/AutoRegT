@@ -8,3 +8,5 @@ venv/
 reg.txt
 proxies.txt
 *.xlsx
+apk/*.xapk
+outlook_test/

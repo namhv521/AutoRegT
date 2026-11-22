@@ -14,6 +14,12 @@ import uuid
 
 STATUSES = ("Chưa xử lý", "Đã hoàn tất", "Cần kiểm tra")
 EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+")
+_LEADING_ROW_NUMBER = re.compile(r"^(?:[0-9]+\.[ \t]+|[0-9]+\)[ \t]*|[0-9]+[ \t]+)")
+
+
+def strip_leading_row_number(text: str) -> str:
+    """Remove an optional leading row number (e.g. '1. ', '2) ', '3 ') without altering numeric emails."""
+    return _LEADING_ROW_NUMBER.sub("", (text or "").strip())
 
 
 @dataclass(frozen=True)
@@ -21,6 +27,20 @@ class RegistrationAccount:
     email: str
     password: str = field(repr=False)
     raw_line: str = field(default="", repr=False)
+
+    @property
+    def clean_line(self) -> str:
+        """Full reg.txt row with any leading index removed (for OAuth mail reader)."""
+        return strip_leading_row_number(self.raw_line)
+
+    @property
+    def exact_email(self) -> str:
+        """Email before the first '|' preserving original casing, with any leading index removed."""
+        if self.raw_line:
+            first = strip_leading_row_number(self.raw_line.split("|", 1)[0])
+            if first:
+                return first
+        return self.email
 
 
 def read_first_registration(path):
@@ -31,6 +51,19 @@ def read_first_registration(path):
                 continue
             return _parse_registration_line(line, number)
     raise ValueError("reg.txt chưa có dòng tài khoản nào.")
+
+
+def read_all_registrations(path):
+    """Read all nonblank rows from reg.txt in order; never persist or report secrets."""
+    accounts = []
+    with Path(path).open(encoding="utf-8-sig") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            accounts.append(_parse_registration_line(line, number))
+    if not accounts:
+        raise ValueError("reg.txt chưa có dòng tài khoản nào.")
+    return accounts
 
 
 def count_registration_rows(path):
@@ -87,6 +120,29 @@ def append_line_atomic(path, line):
         os.fsync(handle.fileno())
 
 
+def append_unique_line_atomic(path, line) -> bool:
+    """Append ``line`` to ``path`` only if an identical row (ignoring leading row number) is not already present."""
+    path = Path(path)
+    cleaned = (line or "").rstrip("\r\n")
+    if not cleaned.strip():
+        return False
+    target_exact = cleaned.strip()
+    target_norm = strip_leading_row_number(cleaned).strip()
+    if path.exists():
+        try:
+            existing_lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            existing_lines = []
+        for existing in existing_lines:
+            ex_stripped = existing.strip()
+            if not ex_stripped:
+                continue
+            if ex_stripped == target_exact or strip_leading_row_number(ex_stripped) == target_norm:
+                return False
+    append_line_atomic(path, cleaned)
+    return True
+
+
 def validate_registration_text(text):
     """Validate each nonblank registration row without returning or logging secrets."""
     accounts = []
@@ -100,7 +156,7 @@ def validate_registration_text(text):
 
 def _parse_registration_line(line, number):
     parts = line.rstrip("\r\n").split("|", 2)
-    email = parts[0].strip().lower()
+    email = strip_leading_row_number(parts[0]).lower()
     password = parts[1].strip() if len(parts) > 1 else ""
     if not EMAIL.fullmatch(email) or len(email) > 254 or not password:
         raise ValueError(
@@ -269,6 +325,28 @@ def profile_is_active(profile):
                for marker in ("DevToolsActivePort", "SingletonLock", "SingletonSocket", "SingletonCookie"))
 
 
+def disable_chrome_password_bubble(profile):
+    """Disable Chrome's 'Save password?' prompt in the profile's Preferences file."""
+    prefs_path = Path(profile) / "Default" / "Preferences"
+    try:
+        prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if prefs_path.is_file():
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        data["credentials_enable_service"] = False
+        profile_section = data.get("profile")
+        if not isinstance(profile_section, dict):
+            profile_section = {}
+            data["profile"] = profile_section
+        profile_section["password_manager_enabled"] = False
+        profile_section["password_manager_leak_detection"] = False
+        prefs_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
 def chrome_command(executable, profile, automation=False, proxy_server=None, proxy_bypass=None):
     extra_flags = []
     if automation:
@@ -281,15 +359,17 @@ def chrome_command(executable, profile, automation=False, proxy_server=None, pro
         extra_flags.append(f"--proxy-server={proxy_server}")
         if proxy_bypass:
             extra_flags.append(f"--proxy-bypass-list={proxy_bypass}")
-    return [
+    cmd = [
         str(executable),
         f"--user-data-dir={Path(profile).resolve()}",
         "--no-first-run",
         "--no-default-browser-check",
         "--new-window",
         *extra_flags,
-        "https://www.tiktok.com/signup/phone-or-email/email",
     ]
+    if not automation:
+        cmd.append("https://www.tiktok.com/signup/phone-or-email/email")
+    return cmd
 
 
 def close_profile_chrome(profile, process=None, timeout=6):

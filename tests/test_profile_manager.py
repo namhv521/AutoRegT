@@ -160,6 +160,7 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("--remote-debugging-port=0", command)
         self.assertIn("--remote-debugging-address=127.0.0.1", command)
         self.assertEqual(command[1], f"--user-data-dir={self.root.resolve()}")
+        self.assertNotIn("https://www.tiktok.com/signup/phone-or-email/email", command)
         self.assertNotIn("--remote-debugging-port=0", chrome_command("chrome.exe", self.root))
 
 

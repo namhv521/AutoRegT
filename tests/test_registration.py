@@ -226,13 +226,78 @@ class RegistrationTests(unittest.TestCase):
 
     def test_scrolls_and_fills_email_and_appends_password_suffix(self):
         page = Mock()
-        automation.fill_registration_fields(page, "first@example.com", "AbcCase9")
+        with patch.object(automation, "wait_between_form_actions") as wait:
+            automation.fill_registration_fields(page, "first@example.com", "AbcCase9")
         email, password = [call.args[0] for call in page.locator.call_args_list]
         self.assertEqual(email, 'input[name="email"]')
         self.assertEqual(password, 'input[type="password"]')
         self.assertEqual([call.args[0] for call in page.locator.return_value.fill.call_args_list],
                          ["first@example.com", "AbcCase9@123"])
         self.assertEqual(page.locator.return_value.scroll_into_view_if_needed.call_count, 2)
+        page.locator.return_value.press.assert_called_once_with("Tab")
+        self.assertEqual(wait.call_count, 1)
+
+    def test_username_waits_then_focuses_before_filling_and_signing_up(self):
+        page = Mock()
+        username_input = Mock()
+        signup_button = Mock()
+
+        def locator(selector):
+            if selector == 'input[name="username"]':
+                return username_input
+            return signup_button
+
+        page.locator.side_effect = locator
+        username_input.count.return_value = 1
+        username_input.first = username_input
+        username_input.is_visible.return_value = True
+        signup_button.count.return_value = 1
+        signup_button.first = signup_button
+        signup_button.is_visible.return_value = True
+        signup_button.is_enabled.return_value = True
+
+        events = Mock()
+        events.attach_mock(username_input.click, "click_input")
+        events.attach_mock(username_input.fill, "fill_input")
+        events.attach_mock(signup_button.click, "click_signup")
+
+        with patch.object(automation, "generate_candidate_username", return_value="zusernameab12cd34"), \
+                patch.object(automation, "wait_between_form_actions", side_effect=[3, 4, 2]) as wait:
+            events.attach_mock(wait, "wait")
+            self.assertEqual(automation._try_fill_username_and_signup(page), "@zusernameab12cd34")
+
+        username_input.click.assert_called_once_with(timeout=10000)
+        username_input.fill.assert_called_once_with("zusernameab12cd34", timeout=10000)
+        signup_button.click.assert_called_once_with(timeout=10000)
+        self.assertEqual(wait.call_count, 3)
+        self.assertEqual(
+            [c[0] for c in events.mock_calls],
+            ["click_input", "wait", "fill_input", "wait", "click_signup", "wait"],
+        )
+
+    def test_username_reports_each_focus_fill_and_signup_step(self):
+        page = Mock()
+        username_input = Mock()
+        signup_button = Mock()
+
+        def locator(selector):
+            return username_input if selector == 'input[name="username"]' else signup_button
+
+        page.locator.side_effect = locator
+        for locator_mock in (username_input, signup_button):
+            locator_mock.count.return_value = 1
+            locator_mock.first = locator_mock
+            locator_mock.is_visible.return_value = True
+        signup_button.is_enabled.return_value = True
+        progress = Mock()
+
+        with patch.object(automation, "generate_candidate_username", return_value="zusernameab12cd34"), \
+                patch.object(automation, "wait_between_form_actions", side_effect=[3, 4, 2]):
+            automation._try_fill_username_and_signup(page, on_progress=progress)
+
+        username_input.click.assert_called_once_with(timeout=10000)
+        username_input.fill.assert_called_once_with("zusernameab12cd34", timeout=10000)
+        signup_button.click.assert_called_once_with(timeout=10000)
 
     def test_profile_fills_credentials_after_birthday(self):
         page = Mock()
@@ -242,7 +307,7 @@ class RegistrationTests(unittest.TestCase):
                 patch.object(automation, 'signup_page', return_value=page), \
                 patch.object(automation, 'select_birthday', return_value=birthday) as select, \
                 patch.object(automation, 'fill_registration_fields') as fill, \
-                patch.object(automation, 'send_code_and_check_countdown') as send:
+                patch.object(automation, 'send_code_fast') as send:
             events = Mock()
             events.attach_mock(select, 'birthday')
             events.attach_mock(fill, 'fields')
@@ -250,6 +315,9 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(automation.fill_profile_birthday(Path('profile'), "a@example.com", "Secret9"), birthday)
             self.assertEqual([call[0] for call in events.mock_calls], ['birthday', 'fields', 'send'])
             fill.assert_called_once_with(page, "a@example.com", "Secret9")
+            send.assert_called_once()
+            self.assertIs(send.call_args.args[0], page)
+            self.assertTrue(callable(send.call_args.kwargs["on_progress"]))
 
     def test_worker_error_never_displays_password_or_playwright_call_log(self):
         app = App.__new__(App)
@@ -271,7 +339,7 @@ class RegistrationTests(unittest.TestCase):
                 patch.object(automation, 'signup_page') as page, \
                 patch.object(automation, 'select_birthday'), \
                 patch.object(automation, 'fill_registration_fields') as fill, \
-                patch.object(automation, 'send_code_and_check_countdown') as send, \
+                patch.object(automation, 'send_code_fast') as send, \
                 patch('mail_automation.complete_email_verification') as verify:
             events = Mock()
             for name, method in (("fields", fill), ("send", send), ("verify", verify)):
@@ -280,3 +348,47 @@ class RegistrationTests(unittest.TestCase):
                                              registration_line=row)
             self.assertEqual([call[0] for call in events.mock_calls], ['fields', 'send', 'verify'])
             verify.assert_called_once_with(page.return_value, row, None)
+
+    def test_fill_birthday_enables_complete_username_when_registration_line_present(self):
+        app = App.__new__(App)
+        import queue
+        app.birthday_results = queue.Queue()
+        with patch('app.fill_profile_birthday', return_value=date(1995, 2, 10)) as fill:
+            app.fill_birthday(Path('profile'), 'a@example.com', 'Secret9', 'a@example.com|Secret9|tok')
+        self.assertTrue(fill.call_args.kwargs.get('complete_username'))
+
+    def test_proxyxoay_key_is_saved_reloaded_and_cleared_with_day_province(self):
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk not available")
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as folder, patch("app.BASE", Path(folder)):
+                app = App(root, Path(folder) / "data")
+                app.proxyxoay_key_var.set("my-secret-key")
+                app.save_proxyxoay_key()
+                again = App(root, Path(folder) / "data")
+                self.assertEqual(again.proxyxoay_key_var.get(), "my-secret-key")
+                self.assertEqual(again._proxyxoay_settings()[1], "0")
+                again.clear_proxyxoay_key()
+                third = App(root, Path(folder) / "data")
+                self.assertEqual(third.proxyxoay_key_var.get(), "")
+        finally:
+            root.destroy()
+
+    def test_disable_chrome_password_bubble_writes_preferences_preserving_existing_keys(self):
+        import json
+        with tempfile.TemporaryDirectory() as folder:
+            profile = Path(folder)
+            prefs = profile / 'Default' / 'Preferences'
+            prefs.parent.mkdir(parents=True)
+            prefs.write_text(json.dumps({'profile': {'name': 'KeepMe'}, 'other': 1}), encoding='utf-8')
+            profile_manager.disable_chrome_password_bubble(profile)
+            data = json.loads(prefs.read_text(encoding='utf-8'))
+            self.assertFalse(data['credentials_enable_service'])
+            self.assertFalse(data['profile']['password_manager_enabled'])
+            self.assertFalse(data['profile']['password_manager_leak_detection'])
+            self.assertEqual(data['profile']['name'], 'KeepMe')
+            self.assertEqual(data['other'], 1)

@@ -1,6 +1,8 @@
 """Desktop helper and automated batch runner for TikTok account registration."""
 
 import argparse
+from datetime import date
+import json
 import os
 from pathlib import Path
 import queue
@@ -13,10 +15,34 @@ from tkinter import filedialog, messagebox, ttk
 
 from birthday_automation import (
     ChromeConnectionError,
-     SendCodeError,
+    SendCodeError,
     SignupCompletionError,
     fill_profile_birthday,
     run_complete_registration,
+)
+from browser_engine import (
+    BrowserEngineError,
+    DEFAULT_GPM_API_URL,
+    ENGINE_CHOICES,
+    ENGINE_GPM_API,
+    ENGINE_GPM_CORE,
+    ENGINE_KEY_TO_LABEL,
+    ENGINE_LABEL_TO_KEY,
+    ENGINE_MUMU_ANDROID12,
+    ENGINE_MUMU_CHROME,
+    ENGINE_SHARDBROWSER,
+    find_gpm_chromium_core,
+    launch_managed_browser,
+)
+from mumu_automation import (
+    DEFAULT_XAPK_NAME,
+    MuMuController,
+    MuMuError,
+    TIKTOK_SIGNUP_URL,
+    find_mumu_manager,
+    open_all_mumu_chrome_signup,
+    open_mumu_chrome_signup,
+    run_mumu_registration,
 )
 from excel_tracker import (
     AccountTracker,
@@ -29,15 +55,29 @@ from excel_tracker import (
     now_text,
 )
 from mail_automation import MailVerificationError
+from registration_stages import (
+    REUSE_DONE,
+    REUSE_RUNNING,
+    S_CHROME,
+    S_CLICK_NEXT,
+    S_DONE,
+    S_ENTER_CODE,
+    S_START,
+    failure_info,
+    stage_label,
+)
 from profile_manager import (
     ProfileStore,
     STATUSES,
     append_line_atomic,
+    append_unique_line_atomic,
     chrome_command,
     close_profile_chrome,
     count_registration_rows,
+    disable_chrome_password_bubble,
     find_chrome,
     profile_is_active,
+    read_all_registrations,
     read_first_registration,
     remove_first_registration_line,
     validate_registration_text,
@@ -66,11 +106,10 @@ class App:
         self.stop_batch_requested = False
 
         root.title("AutoregTik — Đăng ký TikTok Tự động Hàng loạt & Quản lý Profile/Excel")
-        root.geometry("1160x840")
-        root.minsize(960, 720)
+        root.geometry("1160x820")
+        root.minsize(820, 480)
 
-        frame = ttk.Frame(root, padding=12)
-        frame.pack(fill="both", expand=True)
+        frame = self._build_scrollable_container(root)
 
         ttk.Label(
             frame,
@@ -88,7 +127,8 @@ class App:
         registration.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         ttk.Label(
             registration,
-            text="Định dạng: email|mật khẩu|refreshToken|client_id|... (tự cắt dòng khi chạy hàng loạt)",
+            text="Mỗi dòng: email | mật khẩu hoặc 1. email | mật khẩu\n"
+                 "Các trường bổ sung sau mật khẩu vẫn được chấp nhận.",
         ).pack(anchor="w")
         self.registration_input = tk.Text(registration, height=4, wrap="none", font=("Consolas", 10))
         self.registration_input.pack(fill="x", pady=(4, 6))
@@ -101,67 +141,163 @@ class App:
         self.registration_status = tk.StringVar(value=f"Tệp: {BASE / 'reg.txt'}")
         ttk.Label(registration_actions, textvariable=self.registration_status).pack(side="left", padx=4)
 
-        # Right: proxies.txt
-        proxy_box = ttk.LabelFrame(top_grid, text="Danh sách Proxy xoay vòng (proxies.txt)", padding=8)
+        # Right: ProxyXoay (one rotating key, saved locally)
+        proxy_box = ttk.LabelFrame(top_grid, text="Proxy xoay (ProxyXoay)", padding=8)
         proxy_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         ttk.Label(
             proxy_box,
-            text="ip:port, ip:port:user:pass hoặc socks5://... (để trống nếu không dùng)",
+            text="Mỗi tài khoản sẽ tự Get proxy mới (IP mới) trước khi mở Chrome.",
         ).pack(anchor="w")
-        self.proxy_input = tk.Text(proxy_box, height=4, wrap="none", font=("Consolas", 10))
-        self.proxy_input.pack(fill="x", pady=(4, 6))
-        proxy_actions = ttk.Frame(proxy_box)
-        proxy_actions.pack(fill="x")
-        ttk.Button(proxy_actions, text="Đọc proxies.txt", command=self.load_proxy_file).pack(side="left")
-        ttk.Button(proxy_actions, text="Lưu proxies.txt", command=self.save_proxy_file).pack(side="left", padx=6)
-        self.proxy_status = tk.StringVar(value="Chưa cấu hình proxy")
-        ttk.Label(proxy_actions, textvariable=self.proxy_status).pack(side="left", padx=4)
 
-        proxyxoay = ttk.Frame(proxy_box)
-        proxyxoay.pack(fill="x", pady=(6, 0))
-        ttk.Label(proxyxoay, text="ProxyXoay key:").pack(side="left")
+        key_row = ttk.Frame(proxy_box)
+        key_row.pack(fill="x", pady=(6, 4))
+        ttk.Label(key_row, text="ProxyXoay key:").pack(side="left")
         self.proxyxoay_key_var = tk.StringVar()
-        ttk.Entry(proxyxoay, textvariable=self.proxyxoay_key_var, show="•", width=20).pack(side="left", padx=(4, 8))
-        ttk.Label(proxyxoay, text="Mã tỉnh:").pack(side="left")
-        self.proxyxoay_province_var = tk.StringVar(value="0")
-        ttk.Entry(proxyxoay, textvariable=self.proxyxoay_province_var, width=5).pack(side="left", padx=(4, 8))
-        ttk.Label(proxyxoay, text="Whitelist IPv4:").pack(side="left")
-        self.proxyxoay_whitelist_var = tk.StringVar()
-        ttk.Entry(proxyxoay, textvariable=self.proxyxoay_whitelist_var, width=14).pack(side="left", padx=(4, 8))
-        self.get_proxy_button = ttk.Button(proxyxoay, text="Get proxy", command=self.get_proxyxoay_preview)
+        self.proxyxoay_key_entry = ttk.Entry(key_row, textvariable=self.proxyxoay_key_var, show="•")
+        self.proxyxoay_key_entry.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        key_actions = ttk.Frame(proxy_box)
+        key_actions.pack(fill="x")
+        ttk.Button(key_actions, text="💾 Lưu key", command=self.save_proxyxoay_key).pack(side="left")
+        ttk.Button(key_actions, text="Xóa key", command=self.clear_proxyxoay_key).pack(side="left", padx=6)
+        self.get_proxy_button = ttk.Button(key_actions, text="Get proxy (thử)", command=self.get_proxyxoay_preview)
         self.get_proxy_button.pack(side="left")
+        self.show_key_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            key_actions, text="Hiện key", variable=self.show_key_var,
+            command=lambda: self.proxyxoay_key_entry.configure(show="" if self.show_key_var.get() else "•"),
+        ).pack(side="left", padx=6)
+
+        self.province_label_var = tk.StringVar(value="Mã tỉnh ProxyXoay: 0 (Random toàn quốc)")
+        ttk.Label(proxy_box, textvariable=self.province_label_var).pack(anchor="w", pady=(6, 0))
+        self.proxy_status = tk.StringVar(value="Chưa lưu key — sẽ chạy mạng trực tiếp (không proxy).")
+        ttk.Label(proxy_box, textvariable=self.proxy_status, wraplength=420).pack(anchor="w", pady=(2, 0))
+        self.proxyxoay_whitelist_var = tk.StringVar(value="")
 
         # Automation & Excel Control Panel
         auto_panel = ttk.LabelFrame(frame, text="Điều khiển Tự động Hàng loạt & Theo dõi Excel", padding=8)
         auto_panel.pack(fill="x", pady=(0, 6))
 
         row1 = ttk.Frame(auto_panel)
-        row1.pack(fill="x", pady=(0, 6))
-        self.batch_button = ttk.Button(
-            row1, text="▶ Chạy tự động hàng loạt (reg.txt)", command=lambda: self.start_auto_registration(batch=True)
+        row1.pack(fill="x", pady=(0, 8))
+        self.batch_button = tk.Button(
+            row1,
+            text="▶ CHẠY TỰ ĐỘNG HÀNG LOẠT (reg.txt)",
+            command=lambda: self.start_auto_registration(batch=True),
+            bg="#16A34A",
+            fg="#FFFFFF",
+            activebackground="#15803D",
+            activeforeground="#FFFFFF",
+            disabledforeground="#E5E7EB",
+            font=("Segoe UI", 12, "bold"),
+            padx=18,
+            pady=8,
+            relief="flat",
+            cursor="hand2",
         )
         self.batch_button.pack(side="left")
-        self.stop_batch_button = ttk.Button(
-            row1, text="⏹ Dừng sau acc hiện tại", command=self.request_stop_batch, state="disabled"
+        self.single_auto_button = tk.Button(
+            row1,
+            text="▶ Chạy 1 acc đầu (Full)",
+            command=lambda: self.start_auto_registration(batch=False),
+            bg="#2563EB",
+            fg="#FFFFFF",
+            activebackground="#1D4ED8",
+            activeforeground="#FFFFFF",
+            disabledforeground="#E5E7EB",
+            font=("Segoe UI", 11, "bold"),
+            padx=14,
+            pady=8,
+            relief="flat",
+            cursor="hand2",
         )
-        self.stop_batch_button.pack(side="left", padx=6)
-        self.single_auto_button = ttk.Button(
-            row1, text="▶ Chạy 1 acc đầu (Full)", command=lambda: self.start_auto_registration(batch=False)
+        self.single_auto_button.pack(side="left", padx=8)
+        self.stop_batch_button = tk.Button(
+            row1,
+            text="⏹ Dừng sau acc hiện tại",
+            command=self.request_stop_batch,
+            state="disabled",
+            bg="#9CA3AF",
+            fg="#FFFFFF",
+            activebackground="#B91C1C",
+            activeforeground="#FFFFFF",
+            disabledforeground="#F3F4F6",
+            font=("Segoe UI", 10, "bold"),
+            padx=12,
+            pady=8,
+            relief="flat",
+            cursor="hand2",
         )
-        self.single_auto_button.pack(side="left", padx=(0, 12))
+        self.stop_batch_button.pack(side="left", padx=(0, 10))
 
+        row_browser = ttk.Frame(auto_panel)
+        row_browser.pack(fill="x", pady=(0, 6))
+        ttk.Label(row_browser, text="Môi trường chạy:").pack(side="left")
+        self.browser_engine_var = tk.StringVar(value=ENGINE_KEY_TO_LABEL[ENGINE_MUMU_CHROME])
+        self.browser_engine_combo = ttk.Combobox(
+            row_browser,
+            textvariable=self.browser_engine_var,
+            values=[label for _, label in ENGINE_CHOICES],
+            state="readonly",
+            width=48,
+        )
+        self.browser_engine_combo.pack(side="left", padx=(6, 12))
+        self.browser_engine_combo.bind("<<ComboboxSelected>>", lambda _e: self.save_browser_engine_settings())
+
+        ttk.Label(row_browser, text="GPMLogin API:").pack(side="left")
+        self.gpm_api_url_var = tk.StringVar(value=DEFAULT_GPM_API_URL)
+        ttk.Entry(row_browser, textvariable=self.gpm_api_url_var, width=22).pack(side="left", padx=(4, 6))
+        ttk.Button(row_browser, text="Lưu trình duyệt", command=self.save_browser_engine_settings).pack(side="left")
+
+        row_mumu = ttk.Frame(auto_panel)
+        row_mumu.pack(fill="x", pady=(0, 6))
+        ttk.Label(row_mumu, text="Máy ảo MuMu (proxy tĩnh tự gắn):").pack(side="left")
+        self._mumu_vm_label_to_index: dict[str, str] = {}
+        self.mumu_vm_var = tk.StringVar(value="(Đang tải danh sách MuMuPlayer...)")
+        self.mumu_vm_combo = ttk.Combobox(
+            row_mumu,
+            textvariable=self.mumu_vm_var,
+            values=[],
+            state="readonly",
+            width=40,
+        )
+        self.mumu_vm_combo.pack(side="left", padx=(6, 6))
+        self.mumu_vm_combo.bind("<<ComboboxSelected>>", lambda _e: self.save_browser_engine_settings())
+        self.refresh_mumu_button = ttk.Button(
+            row_mumu, text="🔄 Tải DS MuMu", command=lambda: self.refresh_mumu_vms(async_load=True)
+        )
+        self.refresh_mumu_button.pack(side="left", padx=(0, 6))
+        self.open_mumu_chrome_button = tk.Button(
+            row_mumu,
+            text="📱 Mở MuMu → Chrome (tiktok.com/signup)",
+            command=lambda: self.start_mumu_chrome_signup(open_all=False),
+            bg="#0D9488",
+            fg="#FFFFFF",
+            activebackground="#0F766E",
+            activeforeground="#FFFFFF",
+            disabledforeground="#E5E7EB",
+            font=("Segoe UI", 10, "bold"),
+            padx=12,
+            pady=4,
+            relief="flat",
+            cursor="hand2",
+        )
+        self.open_mumu_chrome_button.pack(side="left")
+
+        row_opts = ttk.Frame(auto_panel)
+        row_opts.pack(fill="x", pady=(0, 6))
         self.close_after_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            row1, text="Đóng Chrome cũ sau mỗi acc", variable=self.close_after_var
+            row_opts, text="Đóng trình duyệt sau mỗi acc", variable=self.close_after_var
         ).pack(side="left", padx=(0, 12))
 
-        ttk.Label(row1, text="Nghỉ giữa 2 acc (s):").pack(side="left")
+        ttk.Label(row_opts, text="Nghỉ giữa 2 acc (s):").pack(side="left")
         self.delay_var = tk.IntVar(value=3)
-        ttk.Spinbox(row1, from_=1, to=120, textvariable=self.delay_var, width=5).pack(side="left", padx=(4, 12))
+        ttk.Spinbox(row_opts, from_=1, to=120, textvariable=self.delay_var, width=5).pack(side="left", padx=(4, 12))
 
-        ttk.Label(row1, text="Chờ CAPTCHA (s):").pack(side="left")
+        ttk.Label(row_opts, text="Chờ CAPTCHA (s):").pack(side="left")
         self.captcha_wait_var = tk.IntVar(value=120)
-        ttk.Spinbox(row1, from_=30, to=600, textvariable=self.captcha_wait_var, width=5).pack(side="left", padx=4)
+        ttk.Spinbox(row_opts, from_=30, to=600, textvariable=self.captcha_wait_var, width=5).pack(side="left", padx=4)
 
         row2 = ttk.Frame(auto_panel)
         row2.pack(fill="x")
@@ -215,7 +351,9 @@ class App:
         # Bottom profile actions
         actions = ttk.Frame(frame)
         actions.pack(fill="x", pady=8)
-        self.open_button = ttk.Button(actions, text="Mở Chrome / mở lại profile", command=self.open_profile)
+        self.open_button = ttk.Button(
+            actions, text="Mở Chrome thủ công / mở lại profile", command=self.open_profile
+        )
         self.open_button.pack(side="left")
         self.reopen_tiktok_button = ttk.Button(
             actions, text="🌐 Mở xem kênh dòng chọn", command=self.reopen_selected_channel
@@ -238,7 +376,9 @@ class App:
 
         self.refresh()
         self.load_registration_file()
-        self.load_proxy_file()
+        self.load_proxyxoay_key()
+        self.load_browser_engine_settings()
+        self.refresh_mumu_vms(async_load=True)
         self.root.after(150, self.poll_birthday_results)
         self.root.after(150, self.poll_ui_events)
 
@@ -296,6 +436,10 @@ class App:
         self.root.after(5000, lambda: self.registration_status.set(f"Tệp: {path}"))
 
     def load_proxy_file(self):
+        """Refresh the proxy status line (ProxyXoay key, or legacy proxies.txt if no key UI)."""
+        if not hasattr(self, "proxy_input"):
+            self._refresh_proxy_status()
+            return
         path = BASE / "proxies.txt"
         try:
             content = path.read_text(encoding="utf-8-sig") if path.exists() else ""
@@ -345,10 +489,366 @@ class App:
             f"Đã lưu {len(proxies)} proxy vào proxies.txt." if proxies else "Đã xóa danh sách proxy (chạy trực tiếp)."
         )
 
+    # ---------------- Scrollable layout ----------------
+
+    def _build_scrollable_container(self, root):
+        """Return a padded frame inside a vertically scrollable canvas that fills the window."""
+        outer = ttk.Frame(root)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
+        vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        inner = ttk.Frame(canvas, padding=12)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window_id, width=e.width))
+
+        def on_wheel(event):
+            widget = event.widget
+            # Let text boxes and tables scroll themselves.
+            if isinstance(widget, (tk.Text, ttk.Treeview)):
+                return
+            if canvas.winfo_height() < inner.winfo_reqheight():
+                canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+
+        root.bind_all("<MouseWheel>", on_wheel, add="+")
+        self._scroll_canvas = canvas
+        return inner
+
+    # ---------------- ProxyXoay key (saved in data/settings.json) ----------------
+
+    @staticmethod
+    def _today_province() -> str:
+        return "0"
+
+    def _settings_path(self) -> Path:
+        return self.store.root / "settings.json"
+
+    def _read_settings(self) -> dict:
+        try:
+            data = json.loads(self._settings_path().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_settings(self, data: dict) -> None:
+        path = self._settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".settings-", suffix=".tmp", delete=False
+        ) as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            temp = Path(handle.name)
+        os.replace(temp, path)
+
+    def load_proxyxoay_key(self):
+        key = str(self._read_settings().get("proxyxoay_key", "")).strip()
+        self.proxyxoay_key_var.set(key)
+        self._refresh_proxy_status()
+
+    def load_browser_engine_settings(self):
+        settings = self._read_settings()
+        engine_key = str(settings.get("browser_engine", ENGINE_MUMU_CHROME)).strip()
+        label = ENGINE_KEY_TO_LABEL.get(engine_key, ENGINE_KEY_TO_LABEL[ENGINE_MUMU_CHROME])
+        if hasattr(self, "browser_engine_var"):
+            self.browser_engine_var.set(label)
+        api_url = str(settings.get("gpm_api_url", DEFAULT_GPM_API_URL)).strip() or DEFAULT_GPM_API_URL
+        if hasattr(self, "gpm_api_url_var"):
+            self.gpm_api_url_var.set(api_url)
+        self._saved_mumu_vm_index = str(settings.get("mumu_vm_index", "")).strip()
+
+    def save_browser_engine_settings(self):
+        settings = self._read_settings()
+        settings["browser_engine"] = self._selected_browser_engine()
+        settings["gpm_api_url"] = self._gpm_api_url()
+        vm_idx = self._selected_mumu_vm_index()
+        if vm_idx is not None:
+            settings["mumu_vm_index"] = vm_idx
+            self._saved_mumu_vm_index = vm_idx
+        try:
+            self._write_settings(settings)
+            self.notice.set(f"Đã lưu cấu hình: {self.browser_engine_var.get()}")
+        except OSError:
+            pass
+
+    def _selected_browser_engine(self) -> str:
+        label = self.browser_engine_var.get() if hasattr(self, "browser_engine_var") else ""
+        return ENGINE_LABEL_TO_KEY.get(label, ENGINE_MUMU_CHROME)
+
+    def _selected_mumu_vm_index(self) -> str | None:
+        if not hasattr(self, "mumu_vm_var"):
+            return None
+        label = self.mumu_vm_var.get().strip()
+        mapping = getattr(self, "_mumu_vm_label_to_index", {})
+        return mapping.get(label)
+
+    def _apply_mumu_vms(self, vms, error_msg: str = ""):
+        if not hasattr(self, "mumu_vm_combo"):
+            return
+        self._mumu_vm_label_to_index = {}
+        if error_msg or not vms:
+            msg = error_msg or "(Chưa có máy ảo MuMuPlayer nào)"
+            self.mumu_vm_combo.configure(values=[msg])
+            self.mumu_vm_var.set(msg)
+            return
+
+        labels: list[str] = []
+        for vm in vms:
+            lbl = vm.display_label
+            labels.append(lbl)
+            self._mumu_vm_label_to_index[lbl] = vm.index
+        if len(vms) > 1:
+            all_lbl = f"Tất cả máy ảo MuMu ({len(vms)} máy)"
+            labels.append(all_lbl)
+            self._mumu_vm_label_to_index[all_lbl] = "__ALL__"
+
+        self.mumu_vm_combo.configure(values=labels)
+        saved_idx = getattr(self, "_saved_mumu_vm_index", "")
+        chosen = next((lbl for lbl, idx in self._mumu_vm_label_to_index.items() if idx == saved_idx), labels[0])
+        self.mumu_vm_var.set(chosen)
+
+    def refresh_mumu_vms(self, async_load: bool = True):
+        """Reload the list of existing MuMuPlayer VMs without modifying any VM or proxy."""
+        def _worker():
+            try:
+                if find_mumu_manager() is None:
+                    self.ui_events.put(("mumu_vms_loaded", ([], "(Chưa cài MuMuPlayer)")))
+                    return
+                vms = MuMuController().list_vms()
+                self.ui_events.put(("mumu_vms_loaded", (vms, "")))
+            except Exception as err:
+                self.ui_events.put(("mumu_vms_loaded", ([], f"(Không đọc được MuMu: {err})")))
+
+        if async_load:
+            threading.Thread(target=_worker, daemon=True).start()
+        else:
+            _worker()
+
+    def start_mumu_chrome_signup(self, open_all: bool = False):
+        """Launch existing MuMuPlayer VM(s) keeping static proxies untouched, open Chrome, and go to tiktok.com/signup."""
+        if getattr(self, "automation_running", False):
+            self.notice.set("Đang có tiến trình chạy. Hãy chờ hoàn tất.")
+            return
+        if find_mumu_manager() is None:
+            messagebox.showerror(
+                "Không tìm thấy MuMuPlayer",
+                "Không tìm thấy MuMuManager.exe tại C:\\Program Files\\Netease\\MuMuPlayer.",
+                parent=self.root,
+            )
+            return
+
+        selected_idx = self._selected_mumu_vm_index()
+        run_all = bool(open_all or selected_idx == "__ALL__")
+        vm_index = None if run_all else selected_idx
+
+        reg_path = BASE / "reg.txt"
+        reg_accounts: list[tuple[str, str, str, str]] = []
+        if reg_path.exists() and count_registration_rows(reg_path) > 0:
+            try:
+                if run_all:
+                    rows = read_all_registrations(reg_path)
+                    reg_accounts = [(row.exact_email, row.password, row.clean_line, row.raw_line) for row in rows]
+                else:
+                    first_row = read_first_registration(reg_path)
+                    reg_accounts = [(first_row.exact_email, first_row.password, first_row.clean_line, first_row.raw_line)]
+            except (OSError, ValueError, UnicodeError) as error:
+                messagebox.showerror(
+                    "Không đọc được reg.txt",
+                    f"{error} Kiểm tra reg.txt có dữ liệu theo dạng email|mật khẩu|... ({type(error).__name__}).",
+                    parent=self.root,
+                )
+                return
+
+        for acc_email, _, _, _ in reg_accounts:
+            try:
+                self.store.import_text(acc_email)
+            except Exception:
+                pass
+        if reg_accounts:
+            self.refresh()
+
+        self._set_controls_busy(True, is_batch=False)
+        if reg_accounts:
+            self.notice.set(
+                "Đang mở MuMuPlayer (giữ nguyên proxy tĩnh) → Chrome ẩn danh (Incognito) → tiktok.com/signup, "
+                "đăng ký tự động, lưu Excel từng bước, xóa cache/cookie Chrome & tắt MuMu..."
+            )
+        else:
+            self.notice.set(
+                "Đang mở MuMuPlayer (giữ nguyên proxy tĩnh) → Chrome ẩn danh (Incognito) → tiktok.com/signup, chọn ngày sinh ngẫu nhiên (ngày 1–28, tháng 1–12, năm 1990–2005) & bấm Next..."
+            )
+
+        registered_log = self.store.root / "registered.txt"
+        failed_log = self.store.root / "failed.txt"
+        run_log_path = self.store.root / "run.log"
+
+        def _mark_store_status(email_addr: str, status_val: str) -> None:
+            if not email_addr:
+                return
+            try:
+                rec = next((r for r in self.store.records if r["email"] == email_addr.strip().lower()), None)
+                if rec is not None:
+                    self.store.set_status(rec["id"], status_val)
+            except Exception:
+                pass
+
+        def _finalize_session(session, raw_line: str | None, password_val: str | None) -> None:
+            if not session.email:
+                return
+            if session.username_submitted or session.otp_submitted:
+                _mark_store_status(session.email, STATUSES[1])
+                bday_str = f"{session.birthday:%d/%m/%Y}" if session.birthday else ""
+                tiktok_pass = (password_val + "@123") if password_val else ""
+                try:
+                    append_line_atomic(
+                        registered_log,
+                        f"{session.email}|{tiktok_pass}|{session.username}|{bday_str}|{session.proxy}|MuMu #{session.vm_index}",
+                    )
+                except Exception:
+                    pass
+                if raw_line:
+                    try:
+                        remove_first_registration_line(reg_path, raw_line)
+                    except Exception:
+                        pass
+
+        def _worker():
+            try:
+                if run_all:
+                    sessions = open_all_mumu_chrome_signup(
+                        url=TIKTOK_SIGNUP_URL,
+                        accounts=reg_accounts or None,
+                        reg_file_path=reg_path,
+                        failed_log_path=failed_log,
+                        tracker=self.tracker,
+                        log_path=run_log_path,
+                        on_tracker_updated=lambda: self.ui_events.put(("refresh", None)),
+                        on_reg_updated=lambda: self.ui_events.put(("reg_updated", None)),
+                        on_progress=lambda m: self._emit_ui("progress", m),
+                    )
+                    details = []
+                    for pos, s in enumerate(sessions):
+                        if pos < len(reg_accounts):
+                            _finalize_session(s, reg_accounts[pos][3], reg_accounts[pos][1])
+                        parts = []
+                        if s.birthday is not None:
+                            parts.append(f"{s.birthday:%d/%m/%Y}")
+                        if s.email:
+                            parts.append(s.email)
+                        if s.username:
+                            parts.append(f"@{s.username}")
+                        elif s.otp_code:
+                            parts.append(f"OTP:{s.otp_code}")
+                        if parts:
+                            details.append(f"#{s.vm_index}: {' / '.join(parts)}")
+                    detail_suffix = f" | {'; '.join(details)}" if details else ""
+                    summary = (
+                        f"Đã hoàn tất trên {len(sessions)} máy ảo MuMuPlayer → Chrome → {TIKTOK_SIGNUP_URL}"
+                        f"{detail_suffix} (đã lưu Excel & giữ nguyên proxy tĩnh)."
+                    )
+                else:
+                    email_val, password_val, reg_line_val, raw_line_val = (
+                        reg_accounts[0] if reg_accounts else (None, None, None, None)
+                    )
+                    session = open_mumu_chrome_signup(
+                        vm_index=vm_index,
+                        url=TIKTOK_SIGNUP_URL,
+                        email=email_val,
+                        password=password_val,
+                        registration_line=reg_line_val,
+                        raw_reg_line=raw_line_val,
+                        reg_file_path=reg_path,
+                        failed_log_path=failed_log,
+                        tracker=self.tracker,
+                        log_path=run_log_path,
+                        on_tracker_updated=lambda: self.ui_events.put(("refresh", None)),
+                        on_reg_updated=lambda: self.ui_events.put(("reg_updated", None)),
+                        on_progress=lambda m: self._emit_ui("progress", m),
+                    )
+                    _finalize_session(session, raw_line_val, password_val)
+                    suffix_parts = []
+                    if session.birthday is not None:
+                        suffix_parts.append(f"Ngày sinh: {session.birthday:%d/%m/%Y}")
+                    if session.email:
+                        suffix_parts.append(f"Email: {session.email}")
+                    if session.password_filled:
+                        suffix_parts.append("Mật khẩu (+@123)")
+                    if session.otp_code:
+                        suffix_parts.append(f"OTP: {session.otp_code}")
+                    if session.username:
+                        suffix_parts.append(f"Username: @{session.username}")
+                    detail_suffix = (" | " + " → ".join(suffix_parts)) if suffix_parts else ""
+                    summary = (
+                        f"Hoàn tất MuMu #{session.vm_index} ({session.vm_name}) → Chrome ({session.chrome_package})"
+                        f"{detail_suffix} (đã lưu Excel & giữ nguyên proxy tĩnh)."
+                    )
+                self._emit_ui("mumu_chrome_done", summary)
+            except MuMuError as err:
+                if reg_accounts:
+                    _mark_store_status(reg_accounts[0][0], STATUSES[2])
+                    try:
+                        append_unique_line_atomic(failed_log, reg_accounts[0][3])
+                    except Exception:
+                        pass
+                self.ui_events.put(("refresh", None))
+                self._emit_ui("batch_error", str(err))
+            except Exception as err:
+                if reg_accounts:
+                    _mark_store_status(reg_accounts[0][0], STATUSES[2])
+                    try:
+                        append_unique_line_atomic(failed_log, reg_accounts[0][3])
+                    except Exception:
+                        pass
+                self.ui_events.put(("refresh", None))
+                self._emit_ui("batch_error", f"Lỗi mở MuMuPlayer/Chrome ({type(err).__name__}): {err}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _gpm_api_url(self) -> str:
+        val = self.gpm_api_url_var.get().strip() if hasattr(self, "gpm_api_url_var") else ""
+        return val or DEFAULT_GPM_API_URL
+
+    def save_proxyxoay_key(self):
+        key = self.proxyxoay_key_var.get().strip()
+        if not key:
+            messagebox.showinfo("Chưa nhập key", "Hãy dán ProxyXoay key trước khi lưu.", parent=self.root)
+            return
+        settings = self._read_settings()
+        settings["proxyxoay_key"] = key
+        try:
+            self._write_settings(settings)
+        except OSError as err:
+            messagebox.showerror("Không lưu được key", str(err), parent=self.root)
+            return
+        self._refresh_proxy_status("Đã lưu key. ")
+
+    def clear_proxyxoay_key(self):
+        self.proxyxoay_key_var.set("")
+        settings = self._read_settings()
+        settings.pop("proxyxoay_key", None)
+        try:
+            self._write_settings(settings)
+        except OSError:
+            pass
+        self._refresh_proxy_status("Đã xóa key. ")
+
+    def _refresh_proxy_status(self, prefix: str = ""):
+        if hasattr(self, "province_label_var"):
+            self.province_label_var.set("Mã tỉnh ProxyXoay: 0 (Random toàn quốc)")
+        if not hasattr(self, "proxy_status"):
+            return
+        if self.proxyxoay_key_var.get().strip():
+            self.proxy_status.set(f"{prefix}Đang dùng ProxyXoay — mỗi tài khoản sẽ lấy 1 IP mới.")
+        else:
+            self.proxy_status.set(f"{prefix}Chưa có key — sẽ chạy mạng trực tiếp (không proxy).")
+
     def _proxyxoay_settings(self) -> tuple[str, str, str]:
         return (
             self.proxyxoay_key_var.get().strip(),
-            self.proxyxoay_province_var.get().strip() or "0",
+            self._today_province(),
             self.proxyxoay_whitelist_var.get().strip(),
         )
 
@@ -375,7 +875,9 @@ class App:
                 live = info.get("live_status", STATUS_UNKNOWN)
                 checked = info.get("last_checked", "")
                 note = info.get("note", "")
-                detail = f"{checked} | {note}".strip(" |")
+                stage = info.get("stage", "")
+                reuse = info.get("reusable", "")
+                detail = " | ".join(part for part in (stage, f"Dùng lại: {reuse}" if reuse else "", note) if part)
                 values = (record["email"], record["status"], uname, proxy, live, detail)
             else:
                 values = (record["email"], record["status"], "", "", "", "")
@@ -486,31 +988,64 @@ class App:
         self.notice.set("Đã xóa email và dữ liệu profile Chrome tương ứng.")
 
     def reopen_selected_channel(self):
-        """Open Chrome on https://www.tiktok.com for an already-created profile."""
+        """Reopen https://www.tiktok.com in ShardBrowser or GPMLogin for an already-created profile."""
         if getattr(self, "automation_running", False):
             self.notice.set("Đang chạy tự động. Hãy chờ hoàn tất trước khi mở kênh.")
             return
         record = self.selected()
         if not record:
             return
-        executable = self._resolve_chrome()
-        if not executable:
-            return
         profile = self.store.profile_path(record["id"])
         profile.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            str(executable),
-            f"--user-data-dir={profile.resolve()}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--new-window",
-            "https://www.tiktok.com",
-        ]
-        try:
-            subprocess.Popen(cmd)
-            self.notice.set(f"Đã mở lại Chrome cho {record['email']}.")
-        except OSError as err:
-            messagebox.showerror("Không mở được Chrome", str(err), parent=self.root)
+        engine = self._selected_browser_engine()
+        info = self.tracker.get(record["email"]) if hasattr(self, "tracker") else None
+        ext_id = (info or {}).get("profile_id", "") if isinstance(info, dict) else ""
+
+        if engine == ENGINE_GPM_CORE:
+            executable = find_gpm_chromium_core()
+            if not executable:
+                messagebox.showerror(
+                    "Không tìm thấy GPMLogin Browser Core",
+                    "Không tìm thấy chrome.exe trong thư mục gpm_browser của GPMLogin.",
+                    parent=self.root,
+                )
+                return
+            cmd = [
+                str(executable),
+                f"--user-data-dir={profile.resolve()}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--new-window",
+                "https://www.tiktok.com",
+            ]
+            try:
+                subprocess.Popen(cmd)
+                self.notice.set(f"Đã mở lại GPMLogin Core cho {record['email']}.")
+            except OSError as err:
+                messagebox.showerror("Không mở được trình duyệt", str(err), parent=self.root)
+            return
+
+        # For ShardBrowser or GPMLogin API, launch in background thread so UI never freezes.
+        gpm_url = self._gpm_api_url()
+        existing_id = ext_id if ext_id and ext_id != record["id"] else ""
+        self.notice.set(f"Đang mở lại trình duyệt ({engine}) cho {record['email']}...")
+
+        def _reopen_worker():
+            try:
+                launch_managed_browser(
+                    engine,
+                    profile_dir=profile,
+                    email=record["email"],
+                    proxy=None,
+                    gpm_api_url=gpm_url,
+                    existing_profile_id=existing_id,
+                    on_progress=lambda m: self._emit_ui("progress", m),
+                )
+                self._emit_ui("progress", f"Đã mở lại {engine} cho {record['email']}.")
+            except BrowserEngineError as err:
+                self._emit_ui("batch_error", str(err))
+
+        threading.Thread(target=_reopen_worker, daemon=True).start()
 
     # ---------------- Legacy / Manual Single Open ----------------
 
@@ -528,16 +1063,35 @@ class App:
         self.open_button.configure(state=btn_state)
         self.delete_button.configure(state=btn_state)
         for attr in (
-            "batch_button", "single_auto_button", "reopen_tiktok_button", "check_all_button", "check_one_button", "get_proxy_button"
+            "batch_button",
+            "single_auto_button",
+            "reopen_tiktok_button",
+            "check_all_button",
+            "check_one_button",
+            "get_proxy_button",
+            "open_mumu_chrome_button",
+            "refresh_mumu_button",
         ):
             if hasattr(self, attr):
                 getattr(self, attr).configure(state=btn_state)
+        if hasattr(self, "batch_button") and isinstance(self.batch_button, tk.Button):
+            self.batch_button.configure(bg="#9CA3AF" if busy else "#16A34A")
+        if hasattr(self, "single_auto_button") and isinstance(self.single_auto_button, tk.Button):
+            self.single_auto_button.configure(bg="#9CA3AF" if busy else "#2563EB")
+        if hasattr(self, "open_mumu_chrome_button") and isinstance(self.open_mumu_chrome_button, tk.Button):
+            self.open_mumu_chrome_button.configure(bg="#9CA3AF" if busy else "#0D9488")
         if hasattr(self, "stop_batch_button"):
-            self.stop_batch_button.configure(state="normal" if (busy and is_batch) else "disabled")
+            can_stop = bool(busy and is_batch)
+            self.stop_batch_button.configure(state="normal" if can_stop else "disabled")
+            if isinstance(self.stop_batch_button, tk.Button):
+                self.stop_batch_button.configure(bg="#DC2626" if can_stop else "#9CA3AF")
 
     def open_profile(self):
         if getattr(self, "automation_running", False):
             self.notice.set("Đang xử lý Chrome. Chờ thao tác hiện tại hoàn tất.")
+            return
+        if hasattr(self, "browser_engine_var") and self._selected_browser_engine() == ENGINE_MUMU_CHROME:
+            self.start_mumu_chrome_signup(open_all=False)
             return
         password = None
         registration_line = None
@@ -563,6 +1117,19 @@ class App:
             record = self.selected()
         if not record:
             return
+        if hasattr(self, "browser_engine_var"):
+            engine = self._selected_browser_engine()
+            gpm_url = self._gpm_api_url()
+            profile = self.store.profile_path(record["id"])
+            profile.mkdir(parents=True, exist_ok=True)
+            self._set_controls_busy(True, is_batch=False)
+            self.notice.set(f"Đang mở trình duyệt ({engine}) và điền thông tin cho {record['email']}...")
+            threading.Thread(
+                target=self._open_managed_and_fill,
+                args=(engine, gpm_url, profile, record["email"], password, registration_line),
+                daemon=True,
+            ).start()
+            return
         executable = self._resolve_chrome()
         if not executable:
             return
@@ -581,6 +1148,7 @@ class App:
                 return
             if not active:
                 devtools_endpoint.unlink(missing_ok=True)
+                disable_chrome_password_bubble(profile)
                 subprocess.Popen(chrome_command(executable, profile, automation=True))
         except (OSError, ValueError, RuntimeError) as error:
             messagebox.showerror("Không mở được Chrome", str(error), parent=self.root)
@@ -593,24 +1161,63 @@ class App:
             daemon=True,
         ).start()
 
-    def fill_birthday(self, profile, email, password=None, registration_line=None):
-        self.birthday_results.put((f"{email}: Đang khởi động Playwright và chờ kết nối Chrome...", False))
+    def _open_managed_and_fill(self, engine, gpm_url, profile, email, password=None, registration_line=None):
+        def report_progress(message):
+            full = f"{email}: {message}"
+            self._append_run_log(full)
+            self.birthday_results.put((full, False))
+
+        try:
+            session = launch_managed_browser(
+                engine,
+                profile_dir=profile,
+                email=email,
+                proxy=None,
+                gpm_api_url=gpm_url,
+                on_progress=report_progress,
+            )
+        except BrowserEngineError as err:
+            msg = f"{email}: {err}"
+            self._append_run_log(f"[ERROR] {msg}")
+            self.birthday_results.put((msg, True))
+            return
+        self.fill_birthday(
+            session.profile_dir,
+            email,
+            password=password,
+            registration_line=registration_line,
+            cdp_url=session.cdp_url,
+        )
+
+    def fill_birthday(self, profile, email, password=None, registration_line=None, cdp_url=None):
+        def report_progress(message):
+            full = f"{email}: {message}"
+            self._append_run_log(full)
+            self.birthday_results.put((full, False))
+
+        report_progress("Đang khởi động Playwright và chờ kết nối trình duyệt...")
         failed = False
         try:
+            extra_kwargs = {}
+            if registration_line is not None:
+                extra_kwargs["complete_username"] = True
+            if cdp_url is not None:
+                extra_kwargs["cdp_url"] = cdp_url
             birthday = fill_profile_birthday(
                 profile,
                 email,
                 password,
                 registration_line=registration_line,
-                on_progress=lambda message: self.birthday_results.put((f"{email}: {message}", False)),
+                on_progress=report_progress,
+                **extra_kwargs,
             )
             fields_message = (
-                " Đã điền email, mật khẩu từ reg.txt với đuôi @123, bấm Send code và xác nhận đồng hồ giảm đến 1s."
+                " Đã điền email, mật khẩu từ reg.txt với đuôi @123, bấm Send code và xác nhận đồng hồ."
                 if password is not None
                 else " Đã điền email đã chọn."
             )
             if registration_line is not None:
-                fields_message += " Đã đọc mail Server V2, điền mã 6 số và bấm Next."
+                fields_message += " Đã đọc mail Server V2, điền mã 6 số, bấm Next và hoàn tất tạo Username."
             message = (
                 f"{email}: đã chọn ngày sinh {birthday:%d/%m/%Y}.{fields_message} "
                 "Bạn tiếp tục hoàn tất đăng ký trong Chrome."
@@ -628,6 +1235,7 @@ class App:
                 "Kiểm tra kết nối Chrome, trang TikTok và các trường trên trang. "
                 "Đóng Chrome của profile này rồi bấm mở lại nếu kết nối bị lỗi."
             )
+        self._append_run_log(f"[{'ERROR' if failed else 'DONE'}] {message}")
         self.birthday_results.put((message, True) if failed else message)
 
     def poll_birthday_results(self):
@@ -659,6 +1267,10 @@ class App:
         if getattr(self, "automation_running", False):
             self.notice.set("Đang có tiến trình chạy. Hãy chờ hoàn tất.")
             return
+        engine = self._selected_browser_engine()
+        if engine == ENGINE_MUMU_CHROME:
+            self.start_mumu_chrome_signup(open_all=batch)
+            return
         reg_path = BASE / "reg.txt"
         if count_registration_rows(reg_path) == 0:
             messagebox.showinfo(
@@ -677,9 +1289,41 @@ class App:
                 messagebox.showerror("Lỗi định dạng proxies.txt", str(err), parent=self.root)
                 return
 
-        executable = self._resolve_chrome()
-        if not executable:
+        gpm_api_url = self._gpm_api_url()
+        if engine == ENGINE_MUMU_ANDROID12:
+            if find_mumu_manager() is None:
+                messagebox.showerror(
+                    "Không tìm thấy MuMuPlayer",
+                    "Không tìm thấy MuMuManager.exe tại C:\\Program Files\\Netease\\MuMuPlayer.",
+                    parent=self.root,
+                )
+                return
+            xapk_path = BASE / "apk" / DEFAULT_XAPK_NAME
+            if not xapk_path.is_file():
+                messagebox.showerror(
+                    "Không tìm thấy file TikTok Asia APK",
+                    f"Không tìm thấy file:\n{xapk_path}",
+                    parent=self.root,
+                )
+                return
+        if engine == ENGINE_GPM_CORE and find_gpm_chromium_core() is None:
+            messagebox.showerror(
+                "Không tìm thấy GPMLogin Browser Core",
+                "Không tìm thấy chrome.exe trong thư mục GPMLogin\\gpm_browser. "
+                "Hãy chọn 'ShardBrowser' hoặc kiểm tra cài đặt GPMLogin.",
+                parent=self.root,
+            )
             return
+        if engine == ENGINE_SHARDBROWSER:
+            try:
+                import shardx  # noqa: F401
+            except ImportError:
+                messagebox.showerror(
+                    "Chưa cài ShardBrowser (shardx)",
+                    "Chạy lệnh: python -m pip install shardx rồi mở lại ứng dụng.",
+                    parent=self.root,
+                )
+                return
 
         self.stop_batch_requested = False
         close_after = bool(self.close_after_var.get())
@@ -690,18 +1334,84 @@ class App:
         proxyxoay_settings = self._proxyxoay_settings()
         threading.Thread(
             target=self._batch_worker,
-            args=(executable, batch, close_after, delay_sec, captcha_wait, proxyxoay_settings),
+            args=(None, batch, close_after, delay_sec, captcha_wait, proxyxoay_settings, engine, gpm_api_url),
             daemon=True,
         ).start()
 
+    def _append_run_log(self, message: str):
+        """Append safe progress/error lines (no passwords/tokens) to data/run.log."""
+        try:
+            store = getattr(self, "store", None)
+            log_dir = store.root if store is not None else (BASE / "data")
+            append_line_atomic(log_dir / "run.log", f"[{now_text()}] {message}")
+        except Exception:
+            pass
+
     def _emit_ui(self, kind: str, payload=None):
+        if kind in ("progress", "batch_error", "batch_done", "mumu_chrome_done") and isinstance(payload, str):
+            self._append_run_log(payload)
+        elif kind == "account_finished" and isinstance(payload, dict):
+            self._append_run_log(
+                f"[{payload.get('reg_result', '')}] {payload.get('email', '')} | "
+                f"{payload.get('stage', '')} | {payload.get('note', '')}"
+            )
         self.ui_events.put((kind, payload))
 
-    def _batch_worker(self, executable, batch: bool, close_after: bool, delay_sec: int, captcha_wait: int, proxyxoay_settings=None):
+    @staticmethod
+    def _stage_fields(key: str, *, failed: bool = False, error: str = "") -> dict:
+        """Excel columns describing how far an account got (and whether it can be reused)."""
+        if failed:
+            text, reusable = failure_info(key, error)
+        elif key == S_DONE:
+            text, reusable = stage_label(key), REUSE_DONE
+        else:
+            text, reusable = stage_label(key), REUSE_RUNNING
+        return {"stage": f"[{now_text()[11:]}] {text}", "reusable": reusable}
+
+    def _record_stage(self, account, tiktok_pass, profile_id, proxy_label, key, *, failed=False, error=""):
+        """Write the account's latest stage straight into the Excel tracker (never raises).
+
+        Called synchronously from the batch worker so that e.g. the reg.txt row is already in
+        Excel before the Send code button is pressed.
+        """
+        try:
+            fields = self._stage_fields(key, failed=failed, error=error)
+            kwargs = {}
+            if failed:
+                kwargs.update(reg_result="Thất bại", live_status=STATUS_REG_FAILED, note=error)
+            else:
+                # New attempt: clear any stale failure from an earlier run of the same email.
+                kwargs.update(reg_result="Đang xử lý", live_status=STATUS_UNKNOWN, note="")
+            self.tracker.upsert(
+                account.email,
+                tiktok_password=tiktok_pass,
+                proxy=proxy_label,
+                profile_id=profile_id,
+                reg_line=account.raw_line,
+                checked_at=now_text(),
+                **fields,
+                **kwargs,
+            )
+            self.ui_events.put(("refresh", None))
+        except Exception:
+            pass
+
+    def _batch_worker(
+        self,
+        executable,
+        batch: bool,
+        close_after: bool,
+        delay_sec: int,
+        captcha_wait: int,
+        proxyxoay_settings=None,
+        browser_engine: str | None = None,
+        gpm_api_url: str = DEFAULT_GPM_API_URL,
+    ):
         reg_path = BASE / "reg.txt"
         proxy_path = BASE / "proxies.txt"
         registered_log = self.store.root / "registered.txt"
         failed_log = self.store.root / "failed.txt"
+        error_log = BASE / "error.txt"
 
         total_done = 0
         ok_count = 0
@@ -720,7 +1430,13 @@ class App:
             key, province, whitelist = proxyxoay_settings or ("", "0", "")
             try:
                 if key:
-                    proxy_cfg, proxy_label = fetch_proxyxoay_proxy(key, province, whitelist)
+                    province = self._today_province()
+                    self._emit_ui(
+                        "progress",
+                        f"[{total_done + 1}] {account.email}: Đang Get proxy ProxyXoay mới (mã tỉnh {province})...",
+                    )
+                    proxy_cfg, proxy_label = fetch_proxyxoay_proxy(key, province, whitelist, retries=3)
+                    self._emit_ui("progress", f"[{total_done + 1}] {account.email}: Đã lấy IP mới {proxy_label}")
                 else:
                     proxy_cfg = rotate_next_proxy(proxy_path)
                     proxy_label = proxy_cfg.display_label if proxy_cfg is not None else "Trực tiếp (Không proxy)"
@@ -740,40 +1456,87 @@ class App:
             profile.mkdir(parents=True, exist_ok=True)
             tiktok_pass = account.password + "@123"
 
-            relay = LocalProxyRelay(proxy_cfg)
+            relay = None
             chrome_proc = None
+            managed_session = None
+            current_stage = {"key": S_START}
+
+            def on_stage(stage_key, account=account, tiktok_pass=tiktok_pass, profile_id=record["id"], proxy_label=proxy_label):
+                current_stage["key"] = stage_key
+                self._record_stage(account, tiktok_pass, profile_id, proxy_label, stage_key)
+
+            def stage_payload(failed, error="", key_override=None):
+                return self._stage_fields(key_override or current_stage["key"], failed=failed, error=error)
+
+            on_stage(S_CHROME)
             try:
-                if profile_is_active(profile):
-                    close_profile_chrome(profile)
-                (profile / "DevToolsActivePort").unlink(missing_ok=True)
+                if browser_engine == ENGINE_MUMU_ANDROID12:
+                    outcome = run_mumu_registration(
+                        email=account.email,
+                        password=account.password,
+                        registration_line=account.raw_line,
+                        proxy=proxy_cfg,
+                        xapk_path=BASE / "apk" / DEFAULT_XAPK_NAME,
+                        cache_root=self.store.root,
+                        on_progress=lambda msg, em=account.email, idx=total_done + 1: self._emit_ui(
+                            "progress", f"[{idx}] {em}: {msg}"
+                        ),
+                        on_stage=on_stage,
+                        verification_timeout=captcha_wait,
+                    )
+                else:
+                    if browser_engine:
+                        managed_session = launch_managed_browser(
+                            browser_engine,
+                            profile_dir=profile,
+                            email=account.email,
+                            proxy=proxy_cfg,
+                            gpm_api_url=gpm_api_url,
+                            on_progress=lambda msg, em=account.email, idx=total_done + 1: self._emit_ui(
+                                "progress", f"[{idx}] {em}: {msg}"
+                            ),
+                        )
+                        run_kwargs = {
+                            "profile": managed_session.profile_dir,
+                            "cdp_url": managed_session.cdp_url,
+                        }
+                    else:
+                        if profile_is_active(profile):
+                            close_profile_chrome(profile)
+                        (profile / "DevToolsActivePort").unlink(missing_ok=True)
+                        disable_chrome_password_bubble(profile)
 
-                relay.start()
-                cmd = chrome_command(
-                    executable,
-                    profile,
-                    automation=True,
-                    proxy_server=relay.chrome_proxy_server,
-                    proxy_bypass=PROXY_BYPASS_DEFAULT if relay.chrome_proxy_server else None,
-                )
-                self._emit_ui(
-                    "progress",
-                    f"[{total_done + 1}] {account.email} | Proxy: {proxy_label} — Đang mở Chrome mới...",
-                )
-                chrome_proc = subprocess.Popen(cmd)
+                        relay = LocalProxyRelay(proxy_cfg)
+                        relay.start()
+                        cmd = chrome_command(
+                            executable,
+                            profile,
+                            automation=True,
+                            proxy_server=relay.chrome_proxy_server,
+                            proxy_bypass=PROXY_BYPASS_DEFAULT if relay.chrome_proxy_server else None,
+                        )
+                        self._emit_ui(
+                            "progress",
+                            f"[{total_done + 1}] {account.email} | Proxy: {proxy_label} — Đang mở Chrome mới...",
+                        )
+                        chrome_proc = subprocess.Popen(cmd)
+                        run_kwargs = {"profile": profile}
 
-                outcome = run_complete_registration(
-                    profile=profile,
-                    email=account.email,
-                    password=account.password,
-                    registration_line=account.raw_line,
-                    on_progress=lambda msg, em=account.email, idx=total_done + 1: self._emit_ui(
-                        "progress", f"[{idx}] {em}: {msg}"
-                    ),
-                    close_browser_on_finish=close_after,
-                    fast_mode=True,
-                    verification_timeout=captcha_wait,
-                )
+                    outcome = run_complete_registration(
+                        email=account.email,
+                        password=account.password,
+                        registration_line=account.raw_line,
+                        on_progress=lambda msg, em=account.email, idx=total_done + 1: self._emit_ui(
+                            "progress", f"[{idx}] {em}: {msg}"
+                        ),
+                        close_browser_on_finish=close_after,
+                        fast_mode=True,
+                        verification_timeout=captcha_wait,
+                        on_stage=on_stage,
+                        **run_kwargs,
+                    )
 
+                current_stage["key"] = S_DONE
                 ok_count += 1
                 total_done += 1
                 bday_str = f"{outcome.birthday:%d/%m/%Y}"
@@ -796,13 +1559,55 @@ class App:
                         "live_status": LIVE_NEW,
                         "checked_at": now_text(),
                         "note": outcome.note,
+                        "reg_line": account.raw_line,
+                        **stage_payload(False),
                     },
                 )
-            except (ChromeConnectionError, SendCodeError, MailVerificationError, SignupCompletionError) as err:
+            except MailVerificationError as err:
                 fail_count += 1
                 total_done += 1
                 err_note = str(err)
-                append_line_atomic(failed_log, account.raw_line)
+                if current_stage["key"] in (S_ENTER_CODE, S_CLICK_NEXT):
+                    # OTP was read fine; only typing it / pressing Next failed — keep the profile.
+                    append_unique_line_atomic(failed_log, account.raw_line)
+                    remove_first_registration_line(reg_path, account.raw_line)
+                    self._emit_ui(
+                        "account_finished",
+                        {
+                            "id": record["id"],
+                            "email": account.email,
+                            "status": STATUSES[2],
+                            "tiktok_password": tiktok_pass,
+                            "username": "",
+                            "birthday": "",
+                            "proxy": proxy_label,
+                            "reg_result": "Thất bại",
+                            "live_status": STATUS_REG_FAILED,
+                            "checked_at": now_text(),
+                            "note": err_note,
+                            "reg_line": account.raw_line,
+                            **stage_payload(True, err_note),
+                        },
+                    )
+                else:
+                    append_line_atomic(error_log, account.raw_line)
+                    remove_first_registration_line(reg_path, account.raw_line)
+                    if managed_session is not None:
+                        managed_session.close()
+                    else:
+                        close_profile_chrome(profile, process=chrome_proc)
+                    self.store.delete_account(record["id"])
+                    # Keep the Excel row so the failure reason stays visible.
+                    self._record_stage(
+                        account, tiktok_pass, record["id"], proxy_label, current_stage["key"], failed=True, error=err_note
+                    )
+                    self._emit_ui("progress", f"[{total_done}] {account.email}: Quá thời gian lấy OTP Server V2; đã hủy email/profile và ghi vào error.txt.")
+                    self._emit_ui("refresh")
+            except (MuMuError, BrowserEngineError, ChromeConnectionError, SendCodeError, SignupCompletionError) as err:
+                fail_count += 1
+                total_done += 1
+                err_note = str(err)
+                append_unique_line_atomic(failed_log, account.raw_line)
                 remove_first_registration_line(reg_path, account.raw_line)
                 self._emit_ui(
                     "account_finished",
@@ -818,13 +1623,19 @@ class App:
                         "live_status": STATUS_REG_FAILED,
                         "checked_at": now_text(),
                         "note": err_note,
+                        "reg_line": account.raw_line,
+                        **stage_payload(
+                            True,
+                            err_note,
+                            S_CHROME if isinstance(err, (BrowserEngineError, ChromeConnectionError)) else None,
+                        ),
                     },
                 )
             except Exception as err:
                 fail_count += 1
                 total_done += 1
                 err_note = f"Lỗi không xác định ({type(err).__name__})."
-                append_line_atomic(failed_log, account.raw_line)
+                append_unique_line_atomic(failed_log, account.raw_line)
                 remove_first_registration_line(reg_path, account.raw_line)
                 self._emit_ui(
                     "account_finished",
@@ -840,12 +1651,19 @@ class App:
                         "live_status": STATUS_REG_FAILED,
                         "checked_at": now_text(),
                         "note": err_note,
+                        "reg_line": account.raw_line,
+                        **stage_payload(True, err_note),
                     },
                 )
             finally:
-                if close_after:
-                    close_profile_chrome(profile, process=chrome_proc)
-                    relay.close()
+                if managed_session is not None:
+                    if close_after:
+                        managed_session.close()
+                else:
+                    if close_after:
+                        close_profile_chrome(profile, process=chrome_proc)
+                    if relay is not None:
+                        relay.close()
 
             if not batch:
                 break
@@ -976,6 +1794,9 @@ class App:
                     live_status=payload["live_status"],
                     checked_at=payload["checked_at"],
                     note=payload["note"],
+                    reg_line=payload.get("reg_line"),
+                    stage=payload.get("stage"),
+                    reusable=payload.get("reusable"),
                 )
                 self.load_registration_file()
                 self.load_proxy_file()
@@ -996,8 +1817,23 @@ class App:
                     note=payload["note"],
                 )
                 self.refresh()
+            elif kind == "refresh":
+                self.refresh()
+            elif kind == "reg_updated":
+                self.load_registration_file()
+            elif kind == "mumu_vms_loaded":
+                vms, err_msg = payload
+                self._apply_mumu_vms(vms, err_msg)
+            elif kind == "mumu_chrome_done":
+                self._set_controls_busy(False)
+                self.load_registration_file()
+                self.refresh()
+                self.notice.set(payload)
+                self.refresh_mumu_vms(async_load=True)
             elif kind == "batch_error":
                 self._set_controls_busy(False)
+                self.load_registration_file()
+                self.refresh()
                 self.notice.set(payload)
                 messagebox.showerror("Dừng chạy hàng loạt", payload, parent=self.root)
             elif kind == "batch_done":

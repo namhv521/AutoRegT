@@ -357,7 +357,7 @@ class RegistrationTests(unittest.TestCase):
             app.fill_birthday(Path('profile'), 'a@example.com', 'Secret9', 'a@example.com|Secret9|tok')
         self.assertTrue(fill.call_args.kwargs.get('complete_username'))
 
-    def test_proxyxoay_key_is_saved_reloaded_and_cleared_with_day_province(self):
+    def test_static_proxies_file_is_saved_and_reloaded_in_ui_without_proxyxoay(self):
         import tkinter as tk
         try:
             root = tk.Tk()
@@ -367,14 +367,13 @@ class RegistrationTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as folder, patch("app.BASE", Path(folder)):
                 app = App(root, Path(folder) / "data")
-                app.proxyxoay_key_var.set("my-secret-key")
-                app.save_proxyxoay_key()
+                self.assertFalse(hasattr(app, "proxyxoay_key_var"))
+                app.proxy_input.insert("1.0", "183.81.64.126:43437:user1:pass1\n113.186.153.153:14552:user2:pass2")
+                app.save_proxy_file()
                 again = App(root, Path(folder) / "data")
-                self.assertEqual(again.proxyxoay_key_var.get(), "my-secret-key")
-                self.assertEqual(again._proxyxoay_settings()[1], "0")
-                again.clear_proxyxoay_key()
-                third = App(root, Path(folder) / "data")
-                self.assertEqual(third.proxyxoay_key_var.get(), "")
+                loaded = again.proxy_input.get("1.0", "end-1c").strip().splitlines()
+                self.assertEqual(len(loaded), 2)
+                self.assertIn("183.81.64.126:43437:user1:pass1", loaded[0])
         finally:
             root.destroy()
 
@@ -392,3 +391,41 @@ class RegistrationTests(unittest.TestCase):
             self.assertFalse(data['profile']['password_manager_leak_detection'])
             self.assertEqual(data['profile']['name'], 'KeepMe')
             self.assertEqual(data['other'], 1)
+
+    def test_multi_select_checkboxes_select_failed_and_batch_delete(self):
+        import tkinter as tk
+        from excel_tracker import LIVE_NEW, STATUS_REG_FAILED
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk not available")
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as folder, patch("app.BASE", Path(folder)):
+                app = App(root, Path(folder) / "data")
+                app.store.import_text("ok1@outlook.com\nfail1@outlook.com\nfail2@outlook.com\n")
+                app.tracker.upsert("ok1@outlook.com", live_status=LIVE_NEW, reg_result="Thành công")
+                app.tracker.upsert("fail1@outlook.com", live_status=STATUS_REG_FAILED, reg_result="Thất bại")
+                app.tracker.upsert("fail2@outlook.com", live_status=STATUS_REG_FAILED, reg_result="Thất bại")
+                app.refresh()
+
+                # 1-click "Chọn dòng lỗi" should check ONLY fail1 and fail2
+                app.select_failed_rows()
+                checked_emails = {r["email"] for r in app.store.records if r["id"] in app.checked_ids}
+                self.assertEqual(checked_emails, {"fail1@outlook.com", "fail2@outlook.com"})
+
+                # Batch delete removes both failed rows + their Excel entries while preserving ok1
+                with patch("app.messagebox.askyesno", return_value=True) as confirm, \
+                        patch("app.profile_is_active", return_value=False):
+                    app.delete_selected()
+
+                confirm.assert_called_once()
+                remaining = [r["email"] for r in app.store.records]
+                self.assertEqual(remaining, ["ok1@outlook.com"])
+                self.assertIsNone(app.tracker.get("fail1@outlook.com"))
+                self.assertIsNone(app.tracker.get("fail2@outlook.com"))
+                self.assertIsNotNone(app.tracker.get("ok1@outlook.com"))
+                self.assertEqual(app.checked_ids, set())
+        finally:
+            root.destroy()

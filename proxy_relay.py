@@ -9,20 +9,29 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
 import tempfile
 import threading
+import time
 from urllib.parse import unquote, urlsplit
+from xml.sax.saxutils import escape as _xml_escape
 
 import requests
 
 
 HOST_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$|^\[[0-9a-fA-F:]+\]$")
 PROXY_BYPASS_DEFAULT = "127.0.0.1;localhost;socialautopro.com;*.socialautopro.com"
-PROXYXOAY_API_URL = "https://proxyxoay.shop/api/get.php"
-
-
-class ProxyProviderError(RuntimeError):
-    """Safe error returned by an external proxy provider."""
+DEFAULT_MUMU_RELAY_PORT = 18888
+DEFAULT_MUMU_PROXIFIER_APPS = (
+    "MuMuVMMHeadless.exe",
+    "MuMuNxHeadless.exe",
+    "MuMuVMMNetNAT.exe",
+)
+PROXIFIER_SEARCH_CANDIDATES = (
+    Path(r"C:\Users\Lenovo\Downloads\FakeProxyVip\FakeProxyVip\ProxifierPE\Proxifier.exe"),
+    Path(r"C:\Program Files (x86)\Proxifier\Proxifier.exe"),
+    Path(r"C:\Program Files\Proxifier\Proxifier.exe"),
+)
 
 
 @dataclass(frozen=True)
@@ -158,62 +167,6 @@ def rotate_next_proxy(path: Path) -> ProxyConfig | None:
     return selected
 
 
-def fetch_proxyxoay_proxy(
-    key: str,
-    province: str = "0",
-    whitelist: str = "",
-    retries: int = 0,
-    sleep=None,
-) -> tuple[ProxyConfig, str]:
-    """Fetch one HTTP proxy (new IP) from proxyxoay.shop without exposing the API key.
-
-    When ``retries`` > 0, non-100 responses (e.g. 101/102 while the IP is still
-    rotating) are retried after waiting the number of seconds the API mentions
-    (capped at 60s, default 10s).
-    """
-    import time as _time
-
-    sleep = sleep or _time.sleep
-    if not key.strip():
-        raise ProxyProviderError("Chưa nhập key ProxyXoay.")
-    params = {
-        "key": key.strip(),
-        "nhamang": "random",
-        "tinhthanh": province.strip() or "0",
-        "whitelist": whitelist.strip(),
-    }
-
-    last_error = None
-    for attempt in range(retries + 1):
-        try:
-            response = requests.get(PROXYXOAY_API_URL, params=params, timeout=20)
-            data = response.json()
-        except (requests.RequestException, ValueError) as err:
-            last_error = ProxyProviderError(f"Không lấy được proxy từ ProxyXoay ({type(err).__name__}).")
-            last_error.__cause__ = err
-            wait_s = 10
-        else:
-            status = data.get("status") if isinstance(data, dict) else None
-            if status == 100:
-                raw_proxy = re.sub(r":+\s*$", "", str(data.get("proxyhttp", "")).strip())
-                try:
-                    proxy = parse_proxy_line(raw_proxy)
-                except ValueError as err:
-                    raise ProxyProviderError("ProxyXoay trả về proxy HTTP không hợp lệ.") from err
-                carrier = str(data.get("Nha Mang", "Không rõ")).strip().upper() or "Không rõ"
-                location = str(data.get("Vi Tri", "Không rõ")).strip() or "Không rõ"
-                return proxy, f"{proxy.display_label} | {carrier} | {location}"
-
-            message = data.get("message", "Không có mô tả.") if isinstance(data, dict) else "Phản hồi không hợp lệ."
-            message = str(message).replace(key.strip(), "***")
-            last_error = ProxyProviderError(f"ProxyXoay trả status={status}: {message}")
-            match = re.search(r"(\d+)\s*s", message)
-            wait_s = int(match.group(1)) + 1 if match else 10
-        if attempt < retries:
-            sleep(min(max(wait_s, 3), 60))
-    raise last_error
-
-
 async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         while True:
@@ -232,10 +185,19 @@ async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
 
 
 class LocalProxyRelay:
-    """Local 127.0.0.1 HTTP proxy forwarding to an authenticated HTTP/HTTPS/SOCKS5 upstream."""
+    """Local 127.0.0.1 HTTP proxy forwarding to an HTTP/HTTPS/SOCKS5 upstream (with hot-swap support)."""
 
-    def __init__(self, proxy: ProxyConfig | None):
-        self.proxy = proxy
+    def __init__(
+        self,
+        proxy: ProxyConfig | None = None,
+        *,
+        listen_port: int = 0,
+        always_relay: bool = False,
+    ):
+        self._lock = threading.Lock()
+        self._proxy: ProxyConfig | None = proxy
+        self._listen_port = int(listen_port)
+        self._always_relay = bool(always_relay)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: asyncio.AbstractServer | None = None
         self._thread: threading.Thread | None = None
@@ -244,18 +206,50 @@ class LocalProxyRelay:
         self._start_error: BaseException | None = None
 
     @property
+    def proxy(self) -> ProxyConfig | None:
+        with self._lock:
+            return self._proxy
+
+    @proxy.setter
+    def proxy(self, value: ProxyConfig | None) -> None:
+        self.set_upstream(value)
+
+    @property
+    def port(self) -> int | None:
+        return self._port
+
+    def get_upstream(self) -> ProxyConfig | None:
+        with self._lock:
+            return self._proxy
+
+    def set_upstream(self, proxy: ProxyConfig | None) -> None:
+        """Atomically switch the upstream proxy used for all new connections."""
+        with self._lock:
+            self._proxy = proxy
+
+    @property
     def chrome_proxy_server(self) -> str | None:
-        if self.proxy is None:
+        current = self.get_upstream()
+        if self._always_relay:
+            if self._port is None:
+                raise RuntimeError("LocalProxyRelay chưa được khởi động.")
+            return f"http://127.0.0.1:{self._port}"
+        if current is None:
             return None
-        if not self.proxy.requires_relay:
-            return f"{self.proxy.scheme}://{self.proxy.host}:{self.proxy.port}"
+        if not current.requires_relay:
+            return f"{current.scheme}://{current.host}:{current.port}"
         if self._port is None:
             raise RuntimeError("LocalProxyRelay chưa được khởi động.")
         return f"http://127.0.0.1:{self._port}"
 
     def start(self) -> "LocalProxyRelay":
-        if self.proxy is None or not self.proxy.requires_relay or self._thread is not None:
+        current = self.get_upstream()
+        if self._thread is not None:
             return self
+        if not self._always_relay and (current is None or not current.requires_relay):
+            return self
+        self._ready.clear()
+        self._start_error = None
         self._thread = threading.Thread(target=self._run_loop, name="LocalProxyRelay", daemon=True)
         self._thread.start()
         if not self._ready.wait(timeout=10):
@@ -294,7 +288,7 @@ class LocalProxyRelay:
         self._loop = loop
         try:
             server = loop.run_until_complete(
-                asyncio.start_server(self._handle_client, host="127.0.0.1", port=0)
+                asyncio.start_server(self._handle_client, host="127.0.0.1", port=self._listen_port)
             )
             self._server = server
             sock = server.sockets[0]
@@ -306,6 +300,13 @@ class LocalProxyRelay:
             self._ready.set()
         finally:
             try:
+                if self._server is not None:
+                    self._server.close()
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                 loop.run_until_complete(loop.shutdown_asyncgens())
             except Exception:
                 pass
@@ -323,19 +324,27 @@ class LocalProxyRelay:
                 return
             method, target, version = parts[0], parts[1], parts[2]
 
-            assert self.proxy is not None
-            if self.proxy.scheme in ("http", "https"):
-                upstream_reader, upstream_writer = await self._open_http_upstream()
-                token = base64.b64encode(
-                    f"{self.proxy.username}:{self.proxy.password or ''}".encode("utf-8")
-                ).decode("ascii")
+            upstream = self.get_upstream()
+            if upstream is None:
+                client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                await client_writer.drain()
+                return
+
+            if upstream.scheme in ("http", "https"):
+                upstream_reader, upstream_writer = await self._open_http_upstream(upstream)
                 filtered = [
                     line for line in lines[1:]
                     if line and not line.lower().startswith("proxy-authorization:")
                 ]
+                auth_header = ""
+                if upstream.username is not None:
+                    token = base64.b64encode(
+                        f"{upstream.username}:{upstream.password or ''}".encode("utf-8")
+                    ).decode("ascii")
+                    auth_header = f"Proxy-Authorization: Basic {token}\r\n"
                 rebuilt = (
                     f"{request_line}\r\n"
-                    f"Proxy-Authorization: Basic {token}\r\n"
+                    f"{auth_header}"
                     + ("\r\n".join(filtered) + "\r\n" if filtered else "")
                     + "\r\n"
                 )
@@ -345,9 +354,9 @@ class LocalProxyRelay:
                     _pipe_stream(client_reader, upstream_writer),
                     _pipe_stream(upstream_reader, client_writer),
                 )
-            elif self.proxy.scheme == "socks5":
+            elif upstream.scheme == "socks5":
                 target_host, target_port, rewritten_header = _extract_socks_target(method, target, version, lines[1:])
-                upstream_reader, upstream_writer = await self._open_socks5_upstream(target_host, target_port)
+                upstream_reader, upstream_writer = await self._open_socks5_upstream(upstream, target_host, target_port)
                 if method.upper() == "CONNECT":
                     client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     await client_writer.drain()
@@ -368,28 +377,26 @@ class LocalProxyRelay:
                     except OSError:
                         pass
 
-    async def _open_http_upstream(self):
-        assert self.proxy is not None
-        host = self.proxy.host.strip("[]")
-        ssl_ctx = ssl.create_default_context() if self.proxy.scheme == "https" else None
+    async def _open_http_upstream(self, upstream: ProxyConfig):
+        host = upstream.host.strip("[]")
+        ssl_ctx = ssl.create_default_context() if upstream.scheme == "https" else None
         return await asyncio.wait_for(
-            asyncio.open_connection(host, self.proxy.port, ssl=ssl_ctx),
+            asyncio.open_connection(host, upstream.port, ssl=ssl_ctx),
             timeout=20,
         )
 
-    async def _open_socks5_upstream(self, target_host: str, target_port: int):
-        assert self.proxy is not None
-        host = self.proxy.host.strip("[]")
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, self.proxy.port), timeout=20)
+    async def _open_socks5_upstream(self, upstream: ProxyConfig, target_host: str, target_port: int):
+        host = upstream.host.strip("[]")
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, upstream.port), timeout=20)
         try:
-            writer.write(b"\x05\x02\x00\x02")
+            writer.write(b"\x05\x02\x00\x02" if upstream.username is not None else b"\x05\x01\x00")
             await writer.drain()
             ver, chosen = await asyncio.wait_for(reader.readexactly(2), timeout=15)
             if ver != 5 or chosen not in (0, 2):
                 raise RuntimeError("SOCKS5 handshake rejected")
             if chosen == 2:
-                user_b = (self.proxy.username or "").encode("utf-8")
-                pass_b = (self.proxy.password or "").encode("utf-8")
+                user_b = (upstream.username or "").encode("utf-8")
+                pass_b = (upstream.password or "").encode("utf-8")
                 writer.write(bytes([1, len(user_b)]) + user_b + bytes([len(pass_b)]) + pass_b)
                 await writer.drain()
                 auth_ver, status = await asyncio.wait_for(reader.readexactly(2), timeout=15)
@@ -458,3 +465,223 @@ def _extract_socks_target(method: str, target: str, version: str, header_lines: 
         + "\r\n"
     ).encode("latin-1")
     return host, port, rebuilt
+
+
+def find_proxifier_exe(override: Path | str | None = None) -> Path | None:
+    """Locate Proxifier.exe (Portable Edition bundled with FakeProxyVip or standard Windows install)."""
+    candidates: list[Path] = []
+    if override is not None and str(override).strip():
+        candidates.append(Path(str(override).strip()))
+    env_path = os.environ.get("PROXIFIER_PATH", "").strip()
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.extend(PROXIFIER_SEARCH_CANDIDATES)
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def build_proxifier_mumu_profile_xml(
+    relay_port: int,
+    *,
+    relay_host: str = "127.0.0.1",
+    applications: tuple[str, ...] = DEFAULT_MUMU_PROXIFIER_APPS,
+    direct_only: bool = False,
+) -> str:
+    """Build a Proxifier v4 (.ppx) XML profile routing ONLY MuMuPlayer VM processes to a local relay."""
+    apps_attr = "; ".join(f'"{_xml_escape(app)}"' for app in applications if app.strip())
+    if direct_only:
+        proxy_list_xml = "\t<ProxyList />\n"
+        mumu_rule_xml = ""
+    else:
+        proxy_list_xml = (
+            "\t<ProxyList>\n"
+            "\t\t<Proxy id=\"100\" type=\"HTTPS\">\n"
+            "\t\t\t<Authentication enabled=\"false\" />\n"
+            "\t\t\t<Options>0</Options>\n"
+            f"\t\t\t<Port>{int(relay_port)}</Port>\n"
+            f"\t\t\t<Address>{_xml_escape(relay_host)}</Address>\n"
+            "\t\t</Proxy>\n"
+            "\t</ProxyList>\n"
+        )
+        mumu_rule_xml = (
+            "\t\t<Rule enabled=\"true\">\n"
+            "\t\t\t<Action type=\"Proxy\">100</Action>\n"
+            f"\t\t\t<Applications>{apps_attr}</Applications>\n"
+            "\t\t\t<Name>MuMuRelay</Name>\n"
+            "\t\t</Rule>\n"
+        )
+
+    return (
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<ProxifierProfile version=\"102\" platform=\"Windows\" product_id=\"1\" product_minver=\"400\">\n"
+        "\t<Options>\n"
+        "\t\t<Resolve>\n"
+        "\t\t\t<AutoModeDetection enabled=\"true\" />\n"
+        "\t\t\t<ViaProxy enabled=\"false\" />\n"
+        "\t\t\t<ExclusionList OnlyFromListMode=\"false\">%ComputerName%; localhost; *.local</ExclusionList>\n"
+        "\t\t\t<DnsUdpMode>0</DnsUdpMode>\n"
+        "\t\t</Resolve>\n"
+        "\t\t<Encryption mode=\"disabled\" />\n"
+        "\t\t<ConnectionLoopDetection enabled=\"true\" resolve=\"false\" />\n"
+        "\t\t<ProcessOtherUsers enabled=\"false\" />\n"
+        "\t\t<ProcessServices enabled=\"false\" />\n"
+        "\t\t<HandleDirectConnections enabled=\"false\" />\n"
+        "\t\t<HttpProxiesSupport enabled=\"false\" />\n"
+        "\t\t<ProxificationPortableEngine subsystem=\"32\">\n"
+        "\t\t\t<Type hotpatch=\"true\">Prologue</Type>\n"
+        "\t\t\t<Location>Winsock</Location>\n"
+        "\t\t</ProxificationPortableEngine>\n"
+        "\t\t<ProxificationPortableEngine subsystem=\"64\">\n"
+        "\t\t\t<Type hotpatch=\"true\">Prologue</Type>\n"
+        "\t\t\t<Location>Winsock</Location>\n"
+        "\t\t</ProxificationPortableEngine>\n"
+        "\t</Options>\n"
+        f"{proxy_list_xml}"
+        "\t<ChainList />\n"
+        "\t<RuleList>\n"
+        "\t\t<Rule enabled=\"true\">\n"
+        "\t\t\t<Action type=\"Direct\" />\n"
+        "\t\t\t<Targets>localhost; 127.0.0.1; %ComputerName%; ::1; 10.0.0.0-10.255.255.255; 192.168.0.0-192.168.255.255</Targets>\n"
+        "\t\t\t<Name>Localhost</Name>\n"
+        "\t\t</Rule>\n"
+        f"{mumu_rule_xml}"
+        "\t\t<Rule enabled=\"true\">\n"
+        "\t\t\t<Action type=\"Direct\" />\n"
+        "\t\t\t<Name>Default</Name>\n"
+        "\t\t</Rule>\n"
+        "\t</RuleList>\n"
+        "</ProxifierProfile>\n"
+    )
+
+
+def _is_proxifier_running() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Proxifier.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=creationflags,
+        )
+        return "proxifier.exe" in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+class ProxifierRelaySession:
+    """Manages one fixed LocalProxyRelay + ProxifierPE profile so MuMuPlayer rotates static proxies seamlessly."""
+
+    def __init__(
+        self,
+        *,
+        proxifier_exe: Path | str | None = None,
+        profile_dir: Path | None = None,
+        listen_port: int = DEFAULT_MUMU_RELAY_PORT,
+        applications: tuple[str, ...] = DEFAULT_MUMU_PROXIFIER_APPS,
+        initial_proxy: ProxyConfig | None = None,
+    ):
+        self.proxifier_exe = find_proxifier_exe(proxifier_exe)
+        self.profile_dir = Path(profile_dir) if profile_dir is not None else Path.cwd() / "data"
+        self.listen_port = int(listen_port)
+        self.applications = tuple(applications)
+        self.relay = LocalProxyRelay(initial_proxy, listen_port=self.listen_port, always_relay=True)
+        self.profile_path = self.profile_dir / "mumu_relay.ppx"
+        self.direct_profile_path = self.profile_dir / "mumu_direct.ppx"
+        self._started_proxifier = False
+        self._active = False
+
+    @property
+    def relay_port(self) -> int | None:
+        return self.relay.port
+
+    def start(self, on_progress=None) -> "ProxifierRelaySession":
+        if self._active:
+            return self
+        if self.proxifier_exe is None or not self.proxifier_exe.is_file():
+            raise RuntimeError(
+                "Không tìm thấy Proxifier.exe (cần ProxifierPE trong FakeProxyVip hoặc Proxifier đã cài)."
+            )
+
+        self.relay.start()
+        assert self.relay.port is not None
+
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        xml = build_proxifier_mumu_profile_xml(self.relay.port, applications=self.applications)
+        self.profile_path.write_text(xml, encoding="utf-8")
+
+        was_running = _is_proxifier_running()
+        self._load_profile(self.profile_path)
+        self._started_proxifier = not was_running
+        self._active = True
+
+        # Wait briefly for ProxifierPE to initialize and activate the profile.
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if _is_proxifier_running():
+                break
+            time.sleep(0.4)
+        time.sleep(1.5)
+
+        if on_progress:
+            on_progress(
+                f"Đã bật Local Proxy Relay 127.0.0.1:{self.relay.port} và nạp profile ProxifierPE cho MuMuPlayer."
+            )
+        return self
+
+    def set_proxy(self, proxy: ProxyConfig, on_progress=None) -> None:
+        """Hot-swap the active upstream proxy for all MuMu VM connections without restarting Proxifier."""
+        self.relay.set_upstream(proxy)
+        if on_progress:
+            on_progress(f"Đã chuyển proxy relay 127.0.0.1:{self.relay.port} -> {proxy.display_label}")
+
+    def _load_profile(self, ppx_path: Path) -> None:
+        assert self.proxifier_exe is not None
+        subprocess.Popen(
+            [str(self.proxifier_exe), str(ppx_path), "silent-load"],
+            cwd=str(self.proxifier_exe.parent),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def close(self, *, stop_proxifier_if_started: bool = True, on_progress=None) -> None:
+        try:
+            if self._active and self.proxifier_exe is not None and self.proxifier_exe.is_file():
+                try:
+                    self.direct_profile_path.write_text(
+                        build_proxifier_mumu_profile_xml(self.listen_port, direct_only=True),
+                        encoding="utf-8",
+                    )
+                    self._load_profile(self.direct_profile_path)
+                    time.sleep(0.8)
+                except Exception:
+                    pass
+                if stop_proxifier_if_started and self._started_proxifier and os.name == "nt":
+                    try:
+                        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        subprocess.run(
+                            ["taskkill", "/IM", "Proxifier.exe", "/T", "/F"],
+                            capture_output=True,
+                            timeout=10,
+                            creationflags=creationflags,
+                        )
+                    except Exception:
+                        pass
+        finally:
+            self.relay.close()
+            self._active = False
+            self._started_proxifier = False
+            if on_progress:
+                on_progress("Đã tắt Local Proxy Relay & khôi phục cấu hình ProxifierPE.")
+
+    def __enter__(self) -> "ProxifierRelaySession":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()

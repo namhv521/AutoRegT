@@ -9,8 +9,6 @@ from unittest.mock import Mock, patch
 
 from proxy_relay import (
     LocalProxyRelay,
-    ProxyProviderError,
-    fetch_proxyxoay_proxy,
     parse_proxies_text,
     parse_proxy_line,
     rotate_next_proxy,
@@ -18,44 +16,6 @@ from proxy_relay import (
 
 
 class ProxyRelayTests(unittest.TestCase):
-    def test_fetches_proxyxoay_http_proxy_and_location_label(self):
-        response = Mock()
-        response.json.return_value = {
-            "status": 100,
-            "proxyhttp": "42.117.243.215:10836::",
-            "Nha Mang": "fpt",
-            "Vi Tri": "HaNoi1",
-        }
-        with patch("proxy_relay.requests.get", return_value=response) as get:
-            proxy, label = fetch_proxyxoay_proxy("private-key", province="0", whitelist="1.2.3.4")
-
-        self.assertEqual((proxy.host, proxy.port), ("42.117.243.215", 10836))
-        self.assertEqual(label, "http://42.117.243.215:10836 | FPT | HaNoi1")
-        self.assertEqual(get.call_args.kwargs["params"], {
-            "key": "private-key", "nhamang": "random", "tinhthanh": "0", "whitelist": "1.2.3.4",
-        })
-
-    def test_proxyxoay_api_error_does_not_expose_key(self):
-        response = Mock()
-        response.json.return_value = {"status": 102, "message": "key invalid"}
-        with patch("proxy_relay.requests.get", return_value=response), \
-                self.assertRaises(ProxyProviderError) as error:
-            fetch_proxyxoay_proxy("private-key")
-        self.assertNotIn("private-key", str(error.exception))
-        self.assertIn("102", str(error.exception))
-
-    def test_proxyxoay_retries_until_new_ip_is_ready(self):
-        waiting = Mock()
-        waiting.json.return_value = {"status": 101, "message": "vui long doi 5s"}
-        ready = Mock()
-        ready.json.return_value = {"status": 100, "proxyhttp": "1.2.3.4:10000::", "Nha Mang": "vnpt", "Vi Tri": "LangSon"}
-        sleeps = []
-        with patch("proxy_relay.requests.get", side_effect=[waiting, ready]):
-            proxy, label = fetch_proxyxoay_proxy("k", "20", retries=3, sleep=sleeps.append)
-        self.assertEqual((proxy.host, proxy.port), ("1.2.3.4", 10000))
-        self.assertEqual(sleeps, [6])
-        self.assertIn("LangSon", label)
-
     def test_parses_standard_proxy_formats_without_exposing_secrets_in_repr(self):
         p1 = parse_proxy_line("103.1.2.3:8080")
         self.assertEqual((p1.scheme, p1.host, p1.port, p1.username), ("http", "103.1.2.3", 8080, None))
@@ -131,6 +91,59 @@ class ProxyRelayTests(unittest.TestCase):
         expected_token = base64.b64encode(b"alice:wonderland").decode("ascii")
         self.assertEqual(len(captured_headers), 1)
         self.assertIn(f"Proxy-Authorization: Basic {expected_token}", captured_headers[0])
+
+    def test_local_relay_hot_swaps_upstream_proxy_without_restarting(self):
+        from proxy_relay import build_proxifier_mumu_profile_xml
+
+        captured: list[tuple[str, str]] = []
+
+        def _make_fake_upstream(tag: str):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            port = srv.getsockname()[1]
+
+            def _serve():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        data = conn.recv(4096).decode("latin-1")
+                        captured.append((tag, data))
+                        conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                finally:
+                    srv.close()
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            return port, th
+
+        p1, t1 = _make_fake_upstream("P1")
+        p2, t2 = _make_fake_upstream("P2")
+        cfg1 = parse_proxy_line(f"127.0.0.1:{p1}:u1:pass1")
+        cfg2 = parse_proxy_line(f"127.0.0.1:{p2}")  # unauthenticated HTTP proxy
+
+        with LocalProxyRelay(cfg1, listen_port=0, always_relay=True) as relay:
+            relay_port = relay.port
+            self.assertIsNotNone(relay_port)
+            with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as c1:
+                c1.sendall(b"CONNECT api.ipify.org:443 HTTP/1.1\r\nHost: api.ipify.org:443\r\n\r\n")
+                self.assertIn(b"200", c1.recv(1024))
+
+            relay.set_upstream(cfg2)
+            with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as c2:
+                c2.sendall(b"CONNECT api.ipify.org:443 HTTP/1.1\r\nHost: api.ipify.org:443\r\n\r\n")
+                self.assertIn(b"200", c2.recv(1024))
+
+        t1.join(timeout=3)
+        t2.join(timeout=3)
+        self.assertEqual([tag for tag, _ in captured], ["P1", "P2"])
+        self.assertIn(base64.b64encode(b"u1:pass1").decode("ascii"), captured[0][1])
+        self.assertNotIn("Proxy-Authorization:", captured[1][1])
+
+        xml = build_proxifier_mumu_profile_xml(18888)
+        self.assertIn("<Port>18888</Port>", xml)
+        self.assertIn("MuMuVMMHeadless.exe", xml)
+        self.assertIn('<Action type="Direct" />', xml)
 
 
 if __name__ == "__main__":

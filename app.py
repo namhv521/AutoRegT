@@ -44,6 +44,7 @@ from mumu_automation import (
     open_mumu_chrome_signup,
     run_mumu_registration,
 )
+from scripts.pipeline import run_batch_pipeline
 from excel_tracker import (
     AccountTracker,
     LIVE_NEW,
@@ -85,8 +86,6 @@ from profile_manager import (
 from proxy_relay import (
     LocalProxyRelay,
     PROXY_BYPASS_DEFAULT,
-    ProxyProviderError,
-    fetch_proxyxoay_proxy,
     parse_proxies_text,
     rotate_next_proxy,
 )
@@ -141,38 +140,22 @@ class App:
         self.registration_status = tk.StringVar(value=f"Tệp: {BASE / 'reg.txt'}")
         ttk.Label(registration_actions, textvariable=self.registration_status).pack(side="left", padx=4)
 
-        # Right: ProxyXoay (one rotating key, saved locally)
-        proxy_box = ttk.LabelFrame(top_grid, text="Proxy xoay (ProxyXoay)", padding=8)
+        # Right: Static Proxies (proxies.txt)
+        proxy_box = ttk.LabelFrame(top_grid, text="Danh sách Proxy tĩnh (proxies.txt)", padding=8)
         proxy_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         ttk.Label(
             proxy_box,
-            text="Mỗi tài khoản sẽ tự Get proxy mới (IP mới) trước khi mở Chrome.",
+            text="Mỗi dòng 1 proxy HTTP/SOCKS5: ip:port:user:pass hoặc ip:port\n"
+                 "Tự xoay vòng cho từng email trên máy ảo tạm (clone từ Template #0).",
         ).pack(anchor="w")
-
-        key_row = ttk.Frame(proxy_box)
-        key_row.pack(fill="x", pady=(6, 4))
-        ttk.Label(key_row, text="ProxyXoay key:").pack(side="left")
-        self.proxyxoay_key_var = tk.StringVar()
-        self.proxyxoay_key_entry = ttk.Entry(key_row, textvariable=self.proxyxoay_key_var, show="•")
-        self.proxyxoay_key_entry.pack(side="left", fill="x", expand=True, padx=(6, 0))
-
-        key_actions = ttk.Frame(proxy_box)
-        key_actions.pack(fill="x")
-        ttk.Button(key_actions, text="💾 Lưu key", command=self.save_proxyxoay_key).pack(side="left")
-        ttk.Button(key_actions, text="Xóa key", command=self.clear_proxyxoay_key).pack(side="left", padx=6)
-        self.get_proxy_button = ttk.Button(key_actions, text="Get proxy (thử)", command=self.get_proxyxoay_preview)
-        self.get_proxy_button.pack(side="left")
-        self.show_key_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            key_actions, text="Hiện key", variable=self.show_key_var,
-            command=lambda: self.proxyxoay_key_entry.configure(show="" if self.show_key_var.get() else "•"),
-        ).pack(side="left", padx=6)
-
-        self.province_label_var = tk.StringVar(value="Mã tỉnh ProxyXoay: 0 (Random toàn quốc)")
-        ttk.Label(proxy_box, textvariable=self.province_label_var).pack(anchor="w", pady=(6, 0))
-        self.proxy_status = tk.StringVar(value="Chưa lưu key — sẽ chạy mạng trực tiếp (không proxy).")
-        ttk.Label(proxy_box, textvariable=self.proxy_status, wraplength=420).pack(anchor="w", pady=(2, 0))
-        self.proxyxoay_whitelist_var = tk.StringVar(value="")
+        self.proxy_input = tk.Text(proxy_box, height=4, wrap="none", font=("Consolas", 10))
+        self.proxy_input.pack(fill="x", pady=(4, 6))
+        proxy_actions = ttk.Frame(proxy_box)
+        proxy_actions.pack(fill="x")
+        ttk.Button(proxy_actions, text="Đọc proxies.txt", command=self.load_proxy_file).pack(side="left")
+        ttk.Button(proxy_actions, text="Lưu vào proxies.txt", command=self.save_proxy_file).pack(side="left", padx=6)
+        self.proxy_status = tk.StringVar(value="Chưa dùng proxy (chạy mạng trực tiếp)")
+        ttk.Label(proxy_actions, textvariable=self.proxy_status, wraplength=260).pack(side="left", padx=4)
 
         # Automation & Excel Control Panel
         auto_panel = ttk.LabelFrame(frame, text="Điều khiển Tự động Hàng loạt & Theo dõi Excel", padding=8)
@@ -251,7 +234,7 @@ class App:
 
         row_mumu = ttk.Frame(auto_panel)
         row_mumu.pack(fill="x", pady=(0, 6))
-        ttk.Label(row_mumu, text="Máy ảo MuMu (proxy tĩnh tự gắn):").pack(side="left")
+        ttk.Label(row_mumu, text="Máy ảo mẫu (Template VM — chọn #0):").pack(side="left")
         self._mumu_vm_label_to_index: dict[str, str] = {}
         self.mumu_vm_var = tk.StringVar(value="(Đang tải danh sách MuMuPlayer...)")
         self.mumu_vm_combo = ttk.Combobox(
@@ -323,11 +306,13 @@ class App:
         ttk.Button(manual_bar, text="Nhập tệp TXT", command=self.import_file).pack(side="left", padx=6)
         ttk.Button(manual_bar, text="Xóa ô nhập", command=lambda: self.input.delete("1.0", "end")).pack(side="left")
 
-        # Accounts Treeview
+        # Accounts Treeview (with multi-select checkboxes)
+        self.checked_ids: set[str] = set()
         table = ttk.Frame(frame)
         table.pack(fill="both", expand=True)
-        columns = ("email", "status", "username", "proxy", "live_status", "detail")
-        self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse")
+        columns = ("select", "email", "status", "username", "proxy", "live_status", "detail")
+        self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="extended")
+        self.tree.heading("select", text="☐", command=self.toggle_select_all_rows)
         self.tree.heading("email", text="Email")
         self.tree.heading("status", text="Trạng thái xử lý")
         self.tree.heading("username", text="Username")
@@ -335,18 +320,20 @@ class App:
         self.tree.heading("live_status", text="Trạng thái Live/Die")
         self.tree.heading("detail", text="Kiểm tra cuối / Ghi chú")
 
-        self.tree.column("email", width=240)
-        self.tree.column("status", width=115)
+        self.tree.column("select", width=36, minwidth=32, anchor="center", stretch=False)
+        self.tree.column("email", width=230)
+        self.tree.column("status", width=110)
         self.tree.column("username", width=145)
-        self.tree.column("proxy", width=175)
-        self.tree.column("live_status", width=145)
-        self.tree.column("detail", width=270)
+        self.tree.column("proxy", width=170)
+        self.tree.column("live_status", width=140)
+        self.tree.column("detail", width=265)
 
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self.selection_changed)
+        self.tree.bind("<Button-1>", self._on_tree_click)
 
         # Bottom profile actions
         actions = ttk.Frame(frame)
@@ -359,11 +346,13 @@ class App:
             actions, text="🌐 Mở xem kênh dòng chọn", command=self.reopen_selected_channel
         )
         self.reopen_tiktok_button.pack(side="left", padx=6)
+        ttk.Button(actions, text="☑ Chọn dòng lỗi", command=self.select_failed_rows).pack(side="left", padx=(0, 4))
+        ttk.Button(actions, text="☐ Bỏ chọn", command=self.clear_checked_rows).pack(side="left", padx=(0, 6))
         self.delete_button = ttk.Button(actions, text="Xóa email + profile", command=self.delete_selected)
-        self.delete_button.pack(side="left", padx=6)
-        ttk.Button(actions, text="Sao chép email", command=self.copy_email).pack(side="left", padx=6)
+        self.delete_button.pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="Sao chép email", command=self.copy_email).pack(side="left", padx=(0, 6))
         self.status = tk.StringVar(value=STATUSES[0])
-        ttk.Combobox(actions, textvariable=self.status, values=STATUSES, state="readonly", width=16).pack(side="left")
+        ttk.Combobox(actions, textvariable=self.status, values=STATUSES, state="readonly", width=14).pack(side="left")
         ttk.Button(actions, text="Lưu trạng thái", command=self.save_status).pack(side="left", padx=6)
 
         self.notice = tk.StringVar()
@@ -376,7 +365,7 @@ class App:
 
         self.refresh()
         self.load_registration_file()
-        self.load_proxyxoay_key()
+        self.load_proxy_file()
         self.load_browser_engine_settings()
         self.refresh_mumu_vms(async_load=True)
         self.root.after(150, self.poll_birthday_results)
@@ -436,9 +425,8 @@ class App:
         self.root.after(5000, lambda: self.registration_status.set(f"Tệp: {path}"))
 
     def load_proxy_file(self):
-        """Refresh the proxy status line (ProxyXoay key, or legacy proxies.txt if no key UI)."""
+        """Load static proxies from proxies.txt into the UI editor."""
         if not hasattr(self, "proxy_input"):
-            self._refresh_proxy_status()
             return
         path = BASE / "proxies.txt"
         try:
@@ -518,11 +506,7 @@ class App:
         self._scroll_canvas = canvas
         return inner
 
-    # ---------------- ProxyXoay key (saved in data/settings.json) ----------------
-
-    @staticmethod
-    def _today_province() -> str:
-        return "0"
+    # ---------------- Settings (saved in data/settings.json) ----------------
 
     def _settings_path(self) -> Path:
         return self.store.root / "settings.json"
@@ -543,11 +527,6 @@ class App:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             temp = Path(handle.name)
         os.replace(temp, path)
-
-    def load_proxyxoay_key(self):
-        key = str(self._read_settings().get("proxyxoay_key", "")).strip()
-        self.proxyxoay_key_var.set(key)
-        self._refresh_proxy_status()
 
     def load_browser_engine_settings(self):
         settings = self._read_settings()
@@ -662,16 +641,34 @@ class App:
                 )
                 return
 
-        for acc_email, _, _, _ in reg_accounts:
+        proxy_path = BASE / "proxies.txt"
+        static_proxies = []
+        if proxy_path.exists():
             try:
-                self.store.import_text(acc_email)
+                static_proxies = parse_proxies_text(proxy_path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError, ValueError) as err:
+                messagebox.showerror("Lỗi định dạng proxies.txt", str(err), parent=self.root)
+                return
+
+        use_option1 = bool(reg_accounts and static_proxies)
+        template_idx = (selected_idx if (selected_idx and selected_idx != "__ALL__") else "0")
+
+        # Không import trước toàn bộ reg.txt vào bảng; chỉ import lần lượt từng email khi tới lượt chạy.
+        if not use_option1 and reg_accounts and not run_all:
+            try:
+                self.store.import_text(reg_accounts[0][0])
+                self.refresh()
             except Exception:
                 pass
-        if reg_accounts:
-            self.refresh()
 
-        self._set_controls_busy(True, is_batch=False)
-        if reg_accounts:
+        self.stop_batch_requested = False
+        self._set_controls_busy(True, is_batch=bool(run_all and use_option1))
+        if use_option1:
+            self.notice.set(
+                f"Phương án 1: Clone Template MuMu #{template_idx} → Random thiết bị → xoay {len(static_proxies)} proxy tĩnh "
+                f"(proxies.txt) cho {len(reg_accounts)} email → Chrome ẩn danh → xóa VM tạm sau mỗi acc..."
+            )
+        elif reg_accounts:
             self.notice.set(
                 "Đang mở MuMuPlayer (giữ nguyên proxy tĩnh) → Chrome ẩn danh (Incognito) → tiktok.com/signup, "
                 "đăng ký tự động, lưu Excel từng bước, xóa cache/cookie Chrome & tắt MuMu..."
@@ -690,6 +687,9 @@ class App:
                 return
             try:
                 rec = next((r for r in self.store.records if r["email"] == email_addr.strip().lower()), None)
+                if rec is None:
+                    self.store.import_text(email_addr)
+                    rec = next((r for r in self.store.records if r["email"] == email_addr.strip().lower()), None)
                 if rec is not None:
                     self.store.set_status(rec["id"], status_val)
             except Exception:
@@ -717,7 +717,43 @@ class App:
 
         def _worker():
             try:
-                if run_all:
+                if use_option1:
+                    class _StopProxy:
+                        def is_set(_self):
+                            return bool(getattr(self, "stop_batch_requested", False))
+
+                    def _on_acc_start(email_addr: str):
+                        self.ui_events.put(("ensure_account", email_addr))
+
+                    def _on_acc_done(res):
+                        _mark_store_status(res.email, STATUSES[1] if res.succeeded else STATUSES[2])
+                        self.ui_events.put(("refresh", None))
+
+                    report = run_batch_pipeline(
+                        accounts=reg_accounts,
+                        proxies=static_proxies,
+                        template_index=template_idx,
+                        url=TIKTOK_SIGNUP_URL,
+                        otp_screen_timeout=float(self.captcha_wait_var.get() if hasattr(self, "captcha_wait_var") else 120),
+                        pause_between_accounts=float(self.delay_var.get() if hasattr(self, "delay_var") else 3),
+                        reg_file_path=reg_path,
+                        registered_log_path=registered_log,
+                        failed_log_path=failed_log,
+                        tracker=self.tracker,
+                        log_path=run_log_path,
+                        on_tracker_updated=lambda: self.ui_events.put(("refresh", None)),
+                        on_reg_updated=lambda: self.ui_events.put(("reg_updated", None)),
+                        on_account_start=_on_acc_start,
+                        on_account_done=_on_acc_done,
+                        on_progress=lambda m: self._emit_ui("progress", m),
+                        stop_event=_StopProxy(),
+                    )
+                    summary = (
+                        f"Hoàn tất Phương án 1 (Template #{report.template_index}): "
+                        f"Thành công {report.succeeded}/{report.total} ({report.success_rate:.1f}%) | "
+                        f"Thất bại {report.failed}/{report.total} ({report.failure_rate:.1f}%). Đã xóa sạch VM tạm & lưu Excel."
+                    )
+                elif run_all:
                     sessions = open_all_mumu_chrome_signup(
                         url=TIKTOK_SIGNUP_URL,
                         accounts=reg_accounts or None,
@@ -787,7 +823,7 @@ class App:
                     )
                 self._emit_ui("mumu_chrome_done", summary)
             except MuMuError as err:
-                if reg_accounts:
+                if not use_option1 and reg_accounts:
                     _mark_store_status(reg_accounts[0][0], STATUSES[2])
                     try:
                         append_unique_line_atomic(failed_log, reg_accounts[0][3])
@@ -796,7 +832,7 @@ class App:
                 self.ui_events.put(("refresh", None))
                 self._emit_ui("batch_error", str(err))
             except Exception as err:
-                if reg_accounts:
+                if not use_option1 and reg_accounts:
                     _mark_store_status(reg_accounts[0][0], STATUSES[2])
                     try:
                         append_unique_line_atomic(failed_log, reg_accounts[0][3])
@@ -811,82 +847,142 @@ class App:
         val = self.gpm_api_url_var.get().strip() if hasattr(self, "gpm_api_url_var") else ""
         return val or DEFAULT_GPM_API_URL
 
-    def save_proxyxoay_key(self):
-        key = self.proxyxoay_key_var.get().strip()
-        if not key:
-            messagebox.showinfo("Chưa nhập key", "Hãy dán ProxyXoay key trước khi lưu.", parent=self.root)
-            return
-        settings = self._read_settings()
-        settings["proxyxoay_key"] = key
-        try:
-            self._write_settings(settings)
-        except OSError as err:
-            messagebox.showerror("Không lưu được key", str(err), parent=self.root)
-            return
-        self._refresh_proxy_status("Đã lưu key. ")
-
-    def clear_proxyxoay_key(self):
-        self.proxyxoay_key_var.set("")
-        settings = self._read_settings()
-        settings.pop("proxyxoay_key", None)
-        try:
-            self._write_settings(settings)
-        except OSError:
-            pass
-        self._refresh_proxy_status("Đã xóa key. ")
-
-    def _refresh_proxy_status(self, prefix: str = ""):
-        if hasattr(self, "province_label_var"):
-            self.province_label_var.set("Mã tỉnh ProxyXoay: 0 (Random toàn quốc)")
-        if not hasattr(self, "proxy_status"):
-            return
-        if self.proxyxoay_key_var.get().strip():
-            self.proxy_status.set(f"{prefix}Đang dùng ProxyXoay — mỗi tài khoản sẽ lấy 1 IP mới.")
-        else:
-            self.proxy_status.set(f"{prefix}Chưa có key — sẽ chạy mạng trực tiếp (không proxy).")
-
-    def _proxyxoay_settings(self) -> tuple[str, str, str]:
-        return (
-            self.proxyxoay_key_var.get().strip(),
-            self._today_province(),
-            self.proxyxoay_whitelist_var.get().strip(),
-        )
-
-    def get_proxyxoay_preview(self):
-        key, province, whitelist = self._proxyxoay_settings()
-        try:
-            _, label = fetch_proxyxoay_proxy(key, province, whitelist)
-        except ProxyProviderError as err:
-            messagebox.showerror("Không lấy được ProxyXoay", str(err), parent=self.root)
-            return
-        self.proxy_status.set(f"Đã lấy proxy mới: {label}")
-
     # ---------------- Table & Manual Controls ----------------
 
     def refresh(self):
         selected = self.tree.selection()
+        checked = getattr(self, "checked_ids", None)
+        if checked is None:
+            checked = set()
+            self.checked_ids = checked
+        valid_ids = {r["id"] for r in self.store.records}
+        checked.intersection_update(valid_ids)
+
         self.tree.delete(*self.tree.get_children())
         tracker = getattr(self, "tracker", None)
         for record in self.store.records:
+            mark = "☑" if record["id"] in checked else "☐"
             info = tracker.get(record["email"]) if tracker is not None else None
             if info:
                 uname = info.get("username", "")
                 proxy = info.get("proxy", "")
                 live = info.get("live_status", STATUS_UNKNOWN)
-                checked = info.get("last_checked", "")
                 note = info.get("note", "")
                 stage = info.get("stage", "")
                 reuse = info.get("reusable", "")
                 detail = " | ".join(part for part in (stage, f"Dùng lại: {reuse}" if reuse else "", note) if part)
-                values = (record["email"], record["status"], uname, proxy, live, detail)
+                values = (mark, record["email"], record["status"], uname, proxy, live, detail)
             else:
-                values = (record["email"], record["status"], "", "", "", "")
+                values = (mark, record["email"], record["status"], "", "", "", "")
             self.tree.insert("", "end", iid=record["id"], values=values)
 
-        if selected and self.tree.exists(selected[0]):
-            self.tree.selection_set(selected[0])
-        self.notice.set(f"Có {len(self.store.records)} email. Chọn một dòng để mở profile hoặc chạy tự động hàng loạt.")
+        kept_sel = [iid for iid in selected if self.tree.exists(iid)]
+        if kept_sel:
+            self.tree.selection_set(kept_sel)
+        self._update_check_header_and_delete_label()
+        self.notice.set(
+            f"Có {len(self.store.records)} email (đã tick {len(checked)}). "
+            "Tick ô đầu dòng hoặc bấm 'Chọn dòng lỗi' để xóa hàng loạt."
+        )
         self._update_tracker_summary()
+
+    def _update_check_header_and_delete_label(self):
+        checked = getattr(self, "checked_ids", set())
+        total = len(self.store.records) if hasattr(self, "store") else 0
+        if hasattr(self, "tree"):
+            all_checked = total > 0 and len(checked) >= total
+            try:
+                self.tree.heading("select", text="☑" if all_checked else "☐")
+            except Exception:
+                pass
+        if hasattr(self, "delete_button"):
+            cnt = len(checked)
+            label = f"Xóa {cnt} email đã chọn" if cnt > 0 else "Xóa email + profile"
+            try:
+                self.delete_button.configure(text=label)
+            except Exception:
+                pass
+
+    def _on_tree_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        if region == "cell" and col == "#1":
+            row_id = self.tree.identify_row(event.y)
+            if row_id:
+                self.toggle_row_check(row_id)
+                return "break"
+        return None
+
+    def toggle_row_check(self, row_id: str):
+        checked = getattr(self, "checked_ids", None)
+        if checked is None:
+            checked = set()
+            self.checked_ids = checked
+        if row_id in checked:
+            checked.remove(row_id)
+            mark = "☐"
+        else:
+            checked.add(row_id)
+            mark = "☑"
+        if hasattr(self, "tree") and self.tree.exists(row_id):
+            self.tree.set(row_id, "select", mark)
+        self._update_check_header_and_delete_label()
+        if hasattr(self, "notice"):
+            self.notice.set(f"Đang chọn {len(checked)} email.")
+
+    def toggle_select_all_rows(self):
+        checked = getattr(self, "checked_ids", None)
+        if checked is None:
+            checked = set()
+            self.checked_ids = checked
+        all_ids = [r["id"] for r in self.store.records]
+        if all_ids and len(checked) >= len(all_ids):
+            checked.clear()
+        else:
+            checked.update(all_ids)
+        for rid in all_ids:
+            if hasattr(self, "tree") and self.tree.exists(rid):
+                self.tree.set(rid, "select", "☑" if rid in checked else "☐")
+        self._update_check_header_and_delete_label()
+        if hasattr(self, "notice"):
+            self.notice.set(f"Đang chọn {len(checked)}/{len(all_ids)} email.")
+
+    def clear_checked_rows(self):
+        checked = getattr(self, "checked_ids", None)
+        if checked is None:
+            self.checked_ids = set()
+            checked = self.checked_ids
+        checked.clear()
+        if hasattr(self, "tree"):
+            for rid in self.tree.get_children():
+                self.tree.set(rid, "select", "☐")
+            self.tree.selection_remove(*self.tree.selection())
+        self._update_check_header_and_delete_label()
+        if hasattr(self, "notice"):
+            self.notice.set("Đã bỏ chọn tất cả email.")
+
+    def select_failed_rows(self):
+        """Tick tất cả các dòng có trạng thái Đăng ký lỗi hoặc Cần kiểm tra."""
+        checked = getattr(self, "checked_ids", None)
+        if checked is None:
+            checked = set()
+            self.checked_ids = checked
+        checked.clear()
+        tracker = getattr(self, "tracker", None)
+        for record in self.store.records:
+            info = tracker.get(record["email"]) if tracker is not None else None
+            live = (info or {}).get("live_status", "")
+            is_failed = live == STATUS_REG_FAILED or record.get("status") == STATUSES[2]
+            if is_failed:
+                checked.add(record["id"])
+            if hasattr(self, "tree") and self.tree.exists(record["id"]):
+                self.tree.set(record["id"], "select", "☑" if record["id"] in checked else "☐")
+        self._update_check_header_and_delete_label()
+        if hasattr(self, "notice"):
+            if checked:
+                self.notice.set(f"Đã tick {len(checked)} dòng bị lỗi. Bấm 'Xóa {len(checked)} email đã chọn' để xóa một lượt.")
+            else:
+                self.notice.set("Không có dòng nào bị lỗi trong danh sách.")
 
     def _update_tracker_summary(self):
         tracker = getattr(self, "tracker", None)
@@ -902,14 +998,45 @@ class App:
     def selected(self):
         selection = self.tree.selection()
         if not selection:
+            checked = getattr(self, "checked_ids", set())
+            if checked:
+                rec = next((r for r in self.store.records if r["id"] in checked), None)
+                if rec is not None:
+                    return rec
             messagebox.showinfo("Chọn email", "Hãy chọn một email trong danh sách.", parent=self.root)
             return None
         return next(record for record in self.store.records if record["id"] == selection[0])
 
+    def selected_records(self) -> list[dict]:
+        """Return all checked records, or multi-highlighted records, or the single selected record."""
+        checked = getattr(self, "checked_ids", None)
+        if checked:
+            records = [r for r in self.store.records if r["id"] in checked]
+            if records:
+                return records
+        tree = getattr(self, "tree", None)
+        if tree is not None:
+            try:
+                sel = tree.selection()
+            except Exception:
+                sel = ()
+            if isinstance(sel, (list, tuple)) and len(sel) > 1:
+                sel_set = set(sel)
+                records = [r for r in self.store.records if r["id"] in sel_set]
+                if records:
+                    return records
+        single = self.selected()
+        return [single] if single else []
+
     def selection_changed(self, _event=None):
         selection = self.tree.selection()
         if selection:
-            self.status.set(self.tree.item(selection[0], "values")[1])
+            try:
+                st = self.tree.set(selection[0], "status")
+                if st:
+                    self.status.set(st)
+            except Exception:
+                pass
 
     def import_text(self, text):
         try:
@@ -960,32 +1087,65 @@ class App:
         if getattr(self, "automation_running", False):
             self.notice.set("Chờ thao tác Chrome hiện tại hoàn tất trước khi xóa profile.")
             return
-        record = self.selected()
-        if not record:
+        records = self.selected_records()
+        if not records:
             return
-        prompt = (
-            f"Xóa {record['email']} khỏi danh sách và xóa toàn bộ dữ liệu profile Chrome của email này? "
-            "Không thể hoàn tác. Hãy đóng Chrome của profile này trước."
-        )
+        if len(records) == 1:
+            record = records[0]
+            prompt = (
+                f"Xóa {record['email']} khỏi danh sách và xóa toàn bộ dữ liệu profile Chrome của email này? "
+                "Không thể hoàn tác. Hãy đóng Chrome của profile này trước."
+            )
+        else:
+            preview = "\n".join(f"- {r['email']}" for r in records[:8])
+            more = f"\n... và {len(records) - 8} email khác." if len(records) > 8 else ""
+            prompt = (
+                f"Xóa {len(records)} email đã chọn khỏi danh sách, kèm toàn bộ dữ liệu profile Chrome & dòng Excel?\n\n"
+                f"{preview}{more}\n\nKhông thể hoàn tác."
+            )
         if not messagebox.askyesno("Xác nhận xóa email và profile", prompt, parent=self.root):
             return
-        try:
-            profile = self.store.profile_path(record["id"])
-            if profile_is_active(profile):
-                messagebox.showerror(
-                    "Profile đang được Chrome sử dụng",
-                    "Đóng tất cả cửa sổ Chrome đang dùng profile này rồi thử xóa lại.",
-                    parent=self.root,
-                )
-                return
-            self.store.delete_account(record["id"])
-            if hasattr(self, "tracker"):
-                self.tracker.remove(record["email"])
-        except (OSError, ValueError, RuntimeError) as error:
-            messagebox.showerror("Không xóa được email/profile", str(error), parent=self.root)
-            return
-        self.refresh()
-        self.notice.set("Đã xóa email và dữ liệu profile Chrome tương ứng.")
+
+        deleted_count = 0
+        active_emails: list[str] = []
+        errors: list[str] = []
+        checked = getattr(self, "checked_ids", None)
+
+        for record in records:
+            try:
+                profile = self.store.profile_path(record["id"])
+                if profile_is_active(profile):
+                    active_emails.append(record["email"])
+                    continue
+                self.store.delete_account(record["id"])
+                if hasattr(self, "tracker"):
+                    self.tracker.remove(record["email"])
+                if checked is not None:
+                    checked.discard(record["id"])
+                deleted_count += 1
+            except (OSError, ValueError, RuntimeError) as error:
+                errors.append(f"{record['email']}: {error}")
+
+        if active_emails:
+            messagebox.showerror(
+                "Profile đang được Chrome sử dụng",
+                "Đóng tất cả cửa sổ Chrome đang dùng các profile sau rồi thử xóa lại:\n"
+                + "\n".join(active_emails[:10]),
+                parent=self.root,
+            )
+        if errors:
+            messagebox.showerror(
+                "Không xóa được một số email/profile",
+                "\n".join(errors[:10]),
+                parent=self.root,
+            )
+        if deleted_count > 0:
+            self.refresh()
+            self.notice.set(
+                "Đã xóa email và dữ liệu profile Chrome tương ứng."
+                if deleted_count == 1
+                else f"Đã xóa {deleted_count} email cùng dữ liệu profile & dòng Excel tương ứng."
+            )
 
     def reopen_selected_channel(self):
         """Reopen https://www.tiktok.com in ShardBrowser or GPMLogin for an already-created profile."""
@@ -1068,7 +1228,6 @@ class App:
             "reopen_tiktok_button",
             "check_all_button",
             "check_one_button",
-            "get_proxy_button",
             "open_mumu_chrome_button",
             "refresh_mumu_button",
         ):
@@ -1331,10 +1490,9 @@ class App:
         captcha_wait = max(30, int(self.captcha_wait_var.get() or 120))
 
         self._set_controls_busy(True, is_batch=batch)
-        proxyxoay_settings = self._proxyxoay_settings()
         threading.Thread(
             target=self._batch_worker,
-            args=(None, batch, close_after, delay_sec, captcha_wait, proxyxoay_settings, engine, gpm_api_url),
+            args=(None, batch, close_after, delay_sec, captcha_wait, engine, gpm_api_url),
             daemon=True,
         ).start()
 
@@ -1403,7 +1561,6 @@ class App:
         close_after: bool,
         delay_sec: int,
         captcha_wait: int,
-        proxyxoay_settings=None,
         browser_engine: str | None = None,
         gpm_api_url: str = DEFAULT_GPM_API_URL,
     ):
@@ -1427,22 +1584,11 @@ class App:
                 self._emit_ui("batch_error", f"Dừng do dòng đầu reg.txt không hợp lệ: {err}")
                 return
 
-            key, province, whitelist = proxyxoay_settings or ("", "0", "")
             try:
-                if key:
-                    province = self._today_province()
-                    self._emit_ui(
-                        "progress",
-                        f"[{total_done + 1}] {account.email}: Đang Get proxy ProxyXoay mới (mã tỉnh {province})...",
-                    )
-                    proxy_cfg, proxy_label = fetch_proxyxoay_proxy(key, province, whitelist, retries=3)
-                    self._emit_ui("progress", f"[{total_done + 1}] {account.email}: Đã lấy IP mới {proxy_label}")
-                else:
-                    proxy_cfg = rotate_next_proxy(proxy_path)
-                    proxy_label = proxy_cfg.display_label if proxy_cfg is not None else "Trực tiếp (Không proxy)"
-            except (ProxyProviderError, ValueError, OSError) as err:
-                source = "ProxyXoay" if key else "proxies.txt"
-                self._emit_ui("batch_error", f"Dừng do lỗi lấy proxy {source}: {err}")
+                proxy_cfg = rotate_next_proxy(proxy_path)
+                proxy_label = proxy_cfg.display_label if proxy_cfg is not None else "Trực tiếp (Không proxy)"
+            except (ValueError, OSError) as err:
+                self._emit_ui("batch_error", f"Dừng do lỗi đọc proxy từ proxies.txt: {err}")
                 return
             self._emit_ui("ensure_account", account.email)
             time.sleep(0.15)

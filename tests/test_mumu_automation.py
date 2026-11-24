@@ -798,12 +798,12 @@ class MuMuAutomationTests(unittest.TestCase):
             on_progress=None,
         )
 
-    def test_generate_mumu_username_uses_mixed_case_letters_and_digits(self):
-        samples = [mumu.generate_mumu_username() for _ in range(60)]
+    def test_generate_mumu_username_uses_lowercase_letters_and_digits_only(self):
+        samples = [mumu.generate_mumu_username() for _ in range(80)]
         for uname in samples:
-            self.assertRegex(uname, r"^zusername[A-Za-z0-9]{8}$")
+            self.assertRegex(uname, r"^zusername[a-z0-9]{8}$")
         joined_suffixes = "".join(u[len("zusername") :] for u in samples)
-        self.assertTrue(any(ch.isupper() for ch in joined_suffixes))
+        self.assertFalse(any(ch.isupper() for ch in joined_suffixes))
         self.assertTrue(any(ch.islower() for ch in joined_suffixes))
         self.assertTrue(any(ch.isdigit() for ch in joined_suffixes))
 
@@ -1230,6 +1230,131 @@ class MuMuAutomationTests(unittest.TestCase):
                     )
 
             self.assertEqual(failed_path.read_text(encoding="utf-8").splitlines(), [row_a1, row_b])
+
+    def test_option1_batch_clones_template_rotates_proxies_and_deletes_only_temp_vms(self):
+        from datetime import date
+        from excel_tracker import AccountTracker
+        from proxy_relay import parse_proxy_line
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            reg_path = tmp_path / "reg.txt"
+            failed_path = tmp_path / "failed.txt"
+            registered_path = tmp_path / "registered.txt"
+            log_path = tmp_path / "run.log"
+            tracker = AccountTracker(tmp_path / "data")
+
+            rows = [
+                ("Acc1@outlook.com", "pw1", "Acc1@outlook.com|pw1|TOK1|CID1", "Acc1@outlook.com|pw1|TOK1|CID1"),
+                ("Acc2@outlook.com", "pw2", "Acc2@outlook.com|pw2|TOK2|CID2", "Acc2@outlook.com|pw2|TOK2|CID2"),
+                ("Acc3@outlook.com", "pw3", "Acc3@outlook.com|pw3|TOK3|CID3", "Acc3@outlook.com|pw3|TOK3|CID3"),
+            ]
+            reg_path.write_text("\n".join(r[3] for r in rows) + "\n", encoding="utf-8")
+
+            p1 = parse_proxy_line("183.81.64.126:43437:u1:p1")
+            p2 = parse_proxy_line("113.186.153.153:14552:u2:p2")
+
+            class _FakeRelay:
+                def __init__(self, initial):
+                    self.port = 19999
+                    self.upstreams = []
+                    self.closed = False
+                    self.current = initial
+
+                def start(self):
+                    return self
+
+                def set_upstream(self, proxy):
+                    self.current = proxy
+                    self.upstreams.append(proxy.host)
+
+                def close(self):
+                    self.closed = True
+
+            relay_holder = {}
+
+            def _make_relay(initial):
+                r = _FakeRelay(initial)
+                relay_holder["relay"] = r
+                return r
+
+            ctrl = Mock(spec=mumu.MuMuController)
+            clone_counter = {"n": 0}
+            active_clones: set[str] = set()
+            deleted_vms: list[str] = []
+
+            def _get_vm_info(idx):
+                if idx == "0":
+                    return mumu.MuMuVMInfo(index="0", name="Template-0", android_version="12.0")
+                if idx in active_clones:
+                    return mumu.MuMuVMInfo(index=idx, name=f"Clone-{idx}", android_version="12.0")
+                return None
+
+            def _clone_template(tpl_idx, randomize_device=True, on_progress=None):
+                self.assertEqual(tpl_idx, "0")
+                clone_counter["n"] += 1
+                new_idx = str(clone_counter["n"])
+                active_clones.add(new_idx)
+                return new_idx, {"brand": "Xiaomi", "model": "Redmi Note 12", "imei": "864219000000001"}
+
+            def _delete_vm(idx, on_progress=None):
+                deleted_vms.append(idx)
+                active_clones.discard(idx)
+
+            ctrl.get_vm_info.side_effect = _get_vm_info
+            ctrl.clone_template_vm.side_effect = _clone_template
+            ctrl.ensure_vm_running.side_effect = lambda idx, **kw: (f"127.0.0.1:{16400 + int(idx)}", f"Clone-{idx}")
+            ctrl.attach_local_relay_proxy.side_effect = lambda serial, port, proxy, **kw: proxy.host
+            ctrl.open_chrome_url.return_value = "com.android.chromium"
+            ctrl.complete_chrome_birthday_page.return_value = date(1998, 5, 14)
+            ctrl.complete_chrome_email_page.return_value = True
+            ctrl.complete_chrome_password_page.return_value = (True, True)
+
+            otp_calls = {"n": 0}
+
+            def _otp_flow(*args, **kwargs):
+                otp_calls["n"] += 1
+                if otp_calls["n"] == 2:
+                    raise mumu.MuMuError("TikTok yêu cầu giải CAPTCHA sau khi bấm Sign up.")
+                return f"12345{otp_calls['n']}", True
+
+            ctrl.complete_chrome_otp_via_socialautopro.side_effect = _otp_flow
+            ctrl.complete_chrome_username_page.side_effect = lambda *a, **k: (f"zusernameAb12Cd3{otp_calls['n']}", True)
+            ctrl.close_all_apps_and_clear_chrome.return_value = None
+            ctrl.shutdown_and_delete_vm.side_effect = _delete_vm
+
+            report = mumu.run_mumu_chrome_option1_batch(
+                accounts=rows,
+                proxies=[p1, p2],
+                template_index="0",
+                pause_between_accounts=0.0,
+                fail_on_captcha=True,
+                reg_file_path=reg_path,
+                registered_log_path=registered_path,
+                failed_log_path=failed_path,
+                tracker=tracker,
+                log_path=log_path,
+                controller=ctrl,
+                relay_factory=_make_relay,
+            )
+
+            self.assertEqual(report.total, 3)
+            self.assertEqual(report.succeeded, 2)
+            self.assertEqual(report.failed, 1)
+            self.assertAlmostEqual(report.success_rate, 66.666, places=2)
+            self.assertAlmostEqual(report.failure_rate, 33.333, places=2)
+
+            # Template #0 is NEVER deleted; every temp clone (#1, #2, #3) IS deleted even on failure!
+            self.assertNotIn("0", deleted_vms)
+            self.assertEqual(deleted_vms, ["1", "2", "3"])
+            # Proxies rotated round-robin: P1, P2, P1
+            self.assertEqual(relay_holder["relay"].upstreams, [p1.host, p2.host, p1.host])
+            self.assertTrue(relay_holder["relay"].closed)
+            # reg.txt fully consumed; only Acc2 in failed.txt; Acc1 & Acc3 in registered.txt
+            self.assertEqual(reg_path.read_text(encoding="utf-8").strip(), "")
+            self.assertEqual(failed_path.read_text(encoding="utf-8").splitlines(), [rows[1][3]])
+            self.assertEqual(len(registered_path.read_text(encoding="utf-8").splitlines()), 2)
+            self.assertIn("CAPTCHA", report.results[1].error)
 
 
 if __name__ == "__main__":

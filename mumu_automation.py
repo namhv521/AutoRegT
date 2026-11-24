@@ -29,8 +29,13 @@ from birthday_automation import (
     random_birthday,
 )
 from mail_automation import MailVerificationError, read_mail_code_smart
-from profile_manager import append_unique_line_atomic, remove_first_registration_line, strip_leading_row_number
-from proxy_relay import LocalProxyRelay, ProxyConfig
+from profile_manager import (
+    append_line_atomic,
+    append_unique_line_atomic,
+    remove_first_registration_line,
+    strip_leading_row_number,
+)
+from proxy_relay import LocalProxyRelay, ProxyConfig, parse_proxies_text
 from registration_stages import (
     S_BIRTHDAY,
     S_CHROME,
@@ -129,6 +134,71 @@ class MuMuChromeSession:
     last_stage: str = ""
     incognito: bool = False
     vm_shut_down: bool = False
+    vm_deleted: bool = False
+
+
+@dataclass(frozen=True)
+class Option1AccountResult:
+    """Outcome of one account processed in Option 1 (Clone Template VM + Rotate Proxy + Delete Temp VM)."""
+
+    index: int
+    email: str
+    proxy_label: str
+    exit_ip: str
+    vm_index: str
+    succeeded: bool
+    stage: str
+    username: str = ""
+    otp_code: str = ""
+    birthday: str = ""
+    error: str = ""
+    duration_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class Option1BatchReport:
+    """Aggregated summary returned by run_mumu_chrome_option1_batch."""
+
+    template_index: str
+    total: int
+    succeeded: int
+    failed: int
+    results: tuple[Option1AccountResult, ...]
+
+    @property
+    def success_rate(self) -> float:
+        return (self.succeeded / self.total * 100.0) if self.total else 0.0
+
+    @property
+    def failure_rate(self) -> float:
+        return (self.failed / self.total * 100.0) if self.total else 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "template_index": self.template_index,
+            "total": self.total,
+            "succeeded": self.succeeded,
+            "failed": self.failed,
+            "success_rate": round(self.success_rate, 2),
+            "failure_rate": round(self.failure_rate, 2),
+            "results": [
+                {
+                    "index": r.index,
+                    "email": r.email,
+                    "proxy_label": r.proxy_label,
+                    "exit_ip": r.exit_ip,
+                    "vm_index": r.vm_index,
+                    "succeeded": r.succeeded,
+                    "stage": r.stage,
+                    "username": r.username,
+                    "otp_code": r.otp_code,
+                    "birthday": r.birthday,
+                    "error": r.error,
+                    "duration_seconds": round(r.duration_seconds, 1),
+                }
+                for r in self.results
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -1332,8 +1402,8 @@ def _parse_chrome_otp_page(xml_text: str) -> OtpPageState:
 
 
 def generate_mumu_username() -> str:
-    """Return ``zusername`` followed by 8 random chars from 0-9, a-z, A-Z (e.g. zusernameabCD1234)."""
-    alphabet = string.ascii_letters + string.digits
+    """Return ``zusername`` followed by 8 random lowercase chars from 0-9 and a-z (no uppercase)."""
+    alphabet = string.ascii_lowercase + string.digits
     return "zusername" + "".join(random.choices(alphabet, k=8))
 
 
@@ -1928,6 +1998,18 @@ class MuMuController:
             return is_inc, url_rect, url_txt, menu_rect, del_rect, inc_menu_rect
 
         is_inc, url_rect, _url_txt, menu_rect, _del_rect, _ = _inspect_chrome_bar(self.dump_ui_xml(serial))
+
+        # Retry briefly if Chrome UI was still initializing on a freshly cloned VM.
+        if url_rect is None and menu_rect is None:
+            for retry_idx in range(4):
+                time.sleep(2.0)
+                if retry_idx == 1:
+                    _launch_incognito_activity()
+                    time.sleep(2.0)
+                self.dismiss_chrome_first_run_if_needed(serial, pkg, timeout=4.0)
+                is_inc, url_rect, _url_txt, menu_rect, _del_rect, _ = _inspect_chrome_bar(self.dump_ui_xml(serial))
+                if url_rect is not None or menu_rect is not None:
+                    break
 
         # Fallback: open Incognito tab via Chrome's 3-dot menu if IncognitoTabLauncher wasn't active.
         if not is_inc and menu_rect is not None:
@@ -2641,6 +2723,7 @@ class MuMuController:
 
                 if social_ids:
                     time.sleep(1.5)
+                    self._ensure_tiktok_incognito_tab_foreground(serial)
                     return True
             except Exception:
                 pass
@@ -2650,6 +2733,63 @@ class MuMuController:
         # Fallback: press Android Back key if DevTools tab close wasn't available.
         self._adb(serial, "shell", "input", "keyevent", "4", timeout=10)
         time.sleep(1.5)
+        self._ensure_tiktok_incognito_tab_foreground(serial)
+        return False
+
+    def _ensure_tiktok_incognito_tab_foreground(self, serial: str) -> bool:
+        """If Chrome remained on the Normal tab strip after closing socialautopro, switch back to the Incognito TikTok tab."""
+        try:
+            xml = self.dump_ui_xml(serial)
+        except Exception:
+            return False
+        if _parse_chrome_otp_page(xml).is_otp_page or "tiktok.com" in (xml or "").lower():
+            return True
+
+        def _find_node_rect(xml_text: str, *, res_suffixes: tuple[str, ...] = (), text_re: re.Pattern | None = None):
+            cleaned = (xml_text or "").strip()
+            if not cleaned.startswith("<"):
+                return None
+            try:
+                root = ET.fromstring(cleaned)
+            except ET.ParseError:
+                return None
+            for node in root.iter("node"):
+                res_id = (node.attrib.get("resource-id") or "").strip()
+                text = (node.attrib.get("text") or "").strip()
+                desc = (node.attrib.get("content-desc") or "").strip()
+                rect = _valid_rect(node.attrib.get("bounds") or "")
+                if rect is None:
+                    continue
+                if res_suffixes and res_id.endswith(res_suffixes):
+                    return rect
+                if text_re is not None and (text_re.search(text) or text_re.search(desc)):
+                    return rect
+            return None
+
+        switcher_rect = _find_node_rect(xml, res_suffixes=(":id/tab_switcher_button",))
+        if switcher_rect is None:
+            return False
+        self._tap_rect(serial, switcher_rect)
+        time.sleep(1.2)
+
+        sw_xml = self.dump_ui_xml(serial)
+        inc_tab_btn = _find_node_rect(
+            sw_xml,
+            text_re=re.compile(r"incognito|ẩn\s*danh", re.IGNORECASE),
+        )
+        if inc_tab_btn is not None:
+            self._tap_rect(serial, inc_tab_btn)
+            time.sleep(1.2)
+            sw_xml = self.dump_ui_xml(serial)
+
+        tiktok_card = _find_node_rect(
+            sw_xml,
+            text_re=re.compile(r"tiktok|sign\s*up|verify|6-digit|mã\s*xác", re.IGNORECASE),
+        ) or _find_node_rect(sw_xml, res_suffixes=(":id/tab_thumbnail", ":id/card_view"))
+        if tiktok_card is not None:
+            self._tap_rect(serial, tiktok_card)
+            time.sleep(1.5)
+            return True
         return False
 
     def _find_otp_red_button_rect(
@@ -2901,6 +3041,7 @@ class MuMuController:
         mail_wait_seconds: float = 30.0,
         tolerance_seconds: int = 600,
         otp_screen_timeout: float = 120.0,
+        fail_on_captcha: bool = False,
         on_progress=None,
         on_stage=None,
         on_field_update=None,
@@ -2916,6 +3057,8 @@ class MuMuController:
             if state.is_otp_page:
                 break
             if state.is_captcha_visible:
+                if fail_on_captcha:
+                    raise MuMuError("TikTok yêu cầu giải CAPTCHA sau khi bấm Sign up.")
                 if not captcha_notified and on_progress:
                     on_progress(
                         "Phát hiện CAPTCHA sau khi bấm Sign up — vui lòng giải CAPTCHA trên màn hình MuMuPlayer, "
@@ -2965,7 +3108,12 @@ class MuMuController:
 
         exit_ip = ""
         try:
-            ip_res = self._adb(serial, "shell", "curl", "-s", "--max-time", "5", "https://api.ipify.org", timeout=10)
+            curl_args = ["shell", "curl", "-s", "--max-time", "8"]
+            if http_proxy:
+                proxy_arg = http_proxy if "://" in http_proxy else f"http://{http_proxy}"
+                curl_args += ["-x", proxy_arg]
+            curl_args.append("https://api.ipify.org")
+            ip_res = self._adb(serial, *curl_args, timeout=14)
             raw_ip = (ip_res.stdout or "").strip()
             if re.fullmatch(r"[0-9a-fA-F:.]{7,45}", raw_ip):
                 exit_ip = raw_ip
@@ -3133,6 +3281,129 @@ class MuMuController:
         self._mumu("simulation", "-v", vm_index, "-sk", "mac_address", "-sv", spec["mac_address"], timeout=30)
         self._mumu("simulation", "-v", vm_index, "-sk", "imei", "-sv", spec["imei"], timeout=30)
         return vm_index, spec
+
+    def clone_template_vm(
+        self,
+        template_index: str,
+        *,
+        randomize_device: bool = True,
+        on_progress=None,
+    ) -> tuple[str, dict[str, str]]:
+        """Clone one clean Template MuMuPlayer VM and randomize device identity on the clone."""
+        tpl_idx = str(template_index).strip()
+        if not tpl_idx:
+            raise MuMuError("Chưa chỉ định chỉ số máy ảo mẫu (Template VM) để clone.")
+
+        tpl_vm = self.get_vm_info(tpl_idx)
+        if tpl_vm is None:
+            raise MuMuError(f"Không tìm thấy máy ảo mẫu (Template VM) #{tpl_idx} trong MuMuPlayer.")
+
+        if on_progress:
+            on_progress(f"Đang clone máy ảo sạch từ Template #{tpl_idx} ({tpl_vm.name})...")
+        before_indices = {vm.index for vm in self.list_vms()}
+        cloned = self._mumu("clone", "-v", tpl_idx, "-n", "1", timeout=120)
+
+        vm_index: str | None = None
+        for key, val in cloned.items():
+            if key.isdigit() and key != tpl_idx and isinstance(val, dict) and val.get("errcode", 0) == 0:
+                vm_index = key
+                break
+        if vm_index is None:
+            after_vms = self.list_vms()
+            new_indices = [vm.index for vm in after_vms if vm.index not in before_indices and vm.index != tpl_idx]
+            if new_indices:
+                vm_index = new_indices[-1]
+        if vm_index is None or vm_index == tpl_idx:
+            raise MuMuError(f"Không clone được máy ảo mới từ Template #{tpl_idx}: {cloned}")
+
+        spec = random_device_spec()
+        if randomize_device:
+            if on_progress:
+                on_progress(
+                    f"Đã clone máy ảo tạm #{vm_index}. Đang random thiết bị "
+                    f"({spec['brand']} {spec['model']} | IMEI {spec['imei'][-6:]})..."
+                )
+            try:
+                self._mumu(
+                    "setting", "-v", vm_index,
+                    "-k", "phone_brand", "-val", spec["brand"],
+                    "-k", "phone_model", "-val", spec["model"],
+                    "-k", "phone_miit", "-val", spec["miit"],
+                    "-k", "phone_imei", "-val", spec["imei"],
+                    timeout=60,
+                )
+            except Exception:
+                pass
+            for sim_key, sim_val in (
+                ("android_id", spec["android_id"]),
+                ("mac_address", spec["mac_address"]),
+                ("imei", spec["imei"]),
+            ):
+                try:
+                    self._mumu("simulation", "-v", vm_index, "-sk", sim_key, "-sv", sim_val, timeout=30)
+                except Exception:
+                    pass
+        return vm_index, spec
+
+    def attach_local_relay_proxy(
+        self,
+        serial: str,
+        relay_port: int,
+        proxy: ProxyConfig,
+        *,
+        verify_ip: bool = True,
+        on_progress=None,
+    ) -> str:
+        """Route Android VM Chrome traffic through host LocalProxyRelay via adb reverse + global http_proxy."""
+        port = int(relay_port)
+        rev = self._adb(serial, "reverse", f"tcp:{port}", f"tcp:{port}", timeout=20)
+        if rev.returncode != 0:
+            raise MuMuError(
+                f"Không chuyển tiếp được Local Proxy Relay (adb reverse tcp:{port}): {(rev.stderr or rev.stdout).strip()}"
+            )
+
+        target = f"127.0.0.1:{port}"
+        res = self._adb(serial, "shell", "settings", "put", "global", "http_proxy", target, timeout=15)
+        if res.returncode != 0:
+            raise MuMuError(
+                f"Không gắn được global http_proxy={target} vào máy ảo: {(res.stderr or res.stdout).strip()}"
+            )
+
+        try:
+            self._adb(serial, "shell", "setprop", "persist.sys.timezone", "Asia/Ho_Chi_Minh", timeout=15)
+        except Exception:
+            pass
+
+        exit_ip = ""
+        if verify_ip:
+            for attempt in range(2):
+                ip_res = self._adb(
+                    serial,
+                    "shell",
+                    "curl",
+                    "-s",
+                    "--max-time",
+                    "12",
+                    "-x",
+                    f"http://{target}",
+                    "https://api.ipify.org",
+                    timeout=20,
+                )
+                raw_ip = (ip_res.stdout or "").strip()
+                if re.fullmatch(r"[0-9a-fA-F:.]{7,45}", raw_ip):
+                    exit_ip = raw_ip
+                    break
+                if attempt == 0:
+                    time.sleep(2.0)
+            if not exit_ip:
+                raise MuMuError(
+                    f"Proxy {proxy.display_label} không phản hồi khi kiểm tra IP thoát từ máy ảo (dừng để tránh lộ IP thật)."
+                )
+
+        if on_progress:
+            ip_note = f" | IP thoát xác nhận: {exit_ip}" if exit_ip else ""
+            on_progress(f"Đã gắn proxy {proxy.display_label} qua Local Relay ({target}){ip_note}.")
+        return exit_ip
 
     def launch_and_wait_boot(self, vm_index: str, *, timeout: int = 120, on_progress=None) -> str:
         """Start the VM, wait for Android 12 boot completion, and return ADB serial (host:port)."""
@@ -3981,11 +4252,17 @@ def open_mumu_chrome_signup(
     submit_password: bool = True,
     complete_otp: bool = True,
     otp_wait_seconds: float = 30.0,
+    otp_screen_timeout: float = 120.0,
+    fail_on_captcha: bool = False,
     complete_username: bool = True,
     username: str | None = None,
     username_timeout: float = 45.0,
     incognito: bool = True,
     cleanup_and_shutdown: bool = True,
+    delete_vm_after: bool = False,
+    proxy_config: ProxyConfig | None = None,
+    proxy_relay: LocalProxyRelay | None = None,
+    verify_proxy_ip: bool = True,
     tracker=None,
     log_path: Path | None = None,
     on_tracker_updated=None,
@@ -3995,7 +4272,7 @@ def open_mumu_chrome_signup(
     on_field_update=None,
     controller: MuMuController | None = None,
 ) -> MuMuChromeSession:
-    """Launch an existing MuMuPlayer VM (preserving static proxy), run full Chrome signup, and log every step to Excel."""
+    """Launch a MuMuPlayer VM (optionally attaching LocalProxyRelay), run full Chrome signup, and log every step to Excel."""
     ctrl = controller or MuMuController()
     target_index = str(vm_index).strip() if vm_index is not None and str(vm_index).strip() else None
     if target_index is None:
@@ -4038,6 +4315,8 @@ def open_mumu_chrome_signup(
         if on_field_update is not None:
             on_field_update(fields)
 
+    owned_relay: LocalProxyRelay | None = None
+    vm_deleted = False
     try:
         if clean_email:
             _emit_stage(S_START, f"Bắt đầu đăng ký trên MuMu #{target_index}")
@@ -4046,14 +4325,37 @@ def open_mumu_chrome_signup(
         serial, vm_name = ctrl.ensure_vm_running(target_index, timeout=timeout, on_progress=on_progress)
         profile_label = f"MuMu #{target_index} ({vm_name})"
         proxy_label = ""
-        try:
-            detected_proxy = ctrl.detect_vm_proxy_label(target_index, vm_name, serial)
-            if isinstance(detected_proxy, str):
-                proxy_label = detected_proxy
-        except Exception:
-            proxy_label = f"Proxy tĩnh MuMu #{target_index} ({vm_name})"
-        if not proxy_label:
-            proxy_label = f"Proxy tĩnh MuMu #{target_index} ({vm_name})"
+        if proxy_config is not None:
+            active_relay = proxy_relay
+            if active_relay is None:
+                owned_relay = LocalProxyRelay(proxy_config, listen_port=0, always_relay=True)
+                owned_relay.start()
+                active_relay = owned_relay
+            else:
+                active_relay.set_upstream(proxy_config)
+            relay_port = active_relay.port
+            if relay_port is None:
+                active_relay.start()
+                relay_port = active_relay.port
+            assert relay_port is not None
+            exit_ip = ctrl.attach_local_relay_proxy(
+                serial,
+                relay_port,
+                proxy_config,
+                verify_ip=verify_proxy_ip,
+                on_progress=on_progress,
+            )
+            ip_part = f" | IP: {exit_ip}" if exit_ip else ""
+            proxy_label = f"{proxy_config.display_label}{ip_part} (MuMu #{target_index})"
+        else:
+            try:
+                detected_proxy = ctrl.detect_vm_proxy_label(target_index, vm_name, serial)
+                if isinstance(detected_proxy, str):
+                    proxy_label = detected_proxy
+            except Exception:
+                proxy_label = f"Proxy tĩnh MuMu #{target_index} ({vm_name})"
+            if not proxy_label:
+                proxy_label = f"Proxy tĩnh MuMu #{target_index} ({vm_name})"
         _emit_fields({"profile_id": profile_label, "proxy": proxy_label, "note": f"Đã mở {profile_label}"})
 
         chrome_pkg = ctrl.open_chrome_url(serial, url=url, incognito=incognito, on_progress=on_progress)
@@ -4110,6 +4412,10 @@ def open_mumu_chrome_signup(
                         otp_kwargs["on_stage"] = _emit_stage
                     if tracker is not None or log_path is not None or on_field_update is not None:
                         otp_kwargs["on_field_update"] = _emit_fields
+                    if otp_screen_timeout != 120.0:
+                        otp_kwargs["otp_screen_timeout"] = otp_screen_timeout
+                    if fail_on_captcha:
+                        otp_kwargs["fail_on_captcha"] = True
                     otp_code, otp_submitted = ctrl.complete_chrome_otp_via_socialautopro(
                         serial,
                         clean_line,
@@ -4145,14 +4451,21 @@ def open_mumu_chrome_signup(
             if chosen_username:
                 done_note += f" | Username: @{chosen_username}"
             if cleanup_and_shutdown and username_submitted:
-                ctrl.cleanup_chrome_and_shutdown_vm(
-                    target_index,
-                    serial,
-                    chrome_pkg,
-                    on_progress=on_progress,
-                )
-                vm_shut_down = True
-                done_note += " | Đã đóng app, xóa cache/cookie Chrome & tắt MuMu"
+                if delete_vm_after:
+                    ctrl.close_all_apps_and_clear_chrome(serial, chrome_pkg, on_progress=on_progress)
+                    ctrl.shutdown_and_delete_vm(target_index, on_progress=on_progress)
+                    vm_shut_down = True
+                    vm_deleted = True
+                    done_note += " | Đã đóng app, xóa cache/cookie Chrome & xóa máy ảo tạm"
+                else:
+                    ctrl.cleanup_chrome_and_shutdown_vm(
+                        target_index,
+                        serial,
+                        chrome_pkg,
+                        on_progress=on_progress,
+                    )
+                    vm_shut_down = True
+                    done_note += " | Đã đóng app, xóa cache/cookie Chrome & tắt MuMu"
             step_recorder.finish_success(done_note)
         elif clean_email and tracker is not None:
             # Partial run (e.g. --no-otp or --no-submit-password): keep latest progress synced in Excel.
@@ -4177,6 +4490,7 @@ def open_mumu_chrome_signup(
             last_stage=step_recorder.stage_key,
             incognito=incognito,
             vm_shut_down=vm_shut_down,
+            vm_deleted=vm_deleted,
         )
     except Exception as err:
         step_recorder.finish_failure(err)
@@ -4187,6 +4501,16 @@ def open_mumu_chrome_signup(
                 pass
         raise
     finally:
+        if delete_vm_after and not vm_deleted:
+            try:
+                ctrl.shutdown_and_delete_vm(target_index, on_progress=on_progress)
+            except Exception:
+                pass
+        if owned_relay is not None:
+            try:
+                owned_relay.close()
+            except Exception:
+                pass
         if reg_file_path is not None and full_reg_line:
             try:
                 remove_first_registration_line(reg_file_path, full_reg_line)
@@ -4326,13 +4650,264 @@ def open_all_mumu_chrome_signup(
     return sessions
 
 
+def run_mumu_chrome_option1_batch(
+    *,
+    accounts: list[tuple[str, ...]],
+    proxies: list[ProxyConfig],
+    template_index: str = "0",
+    url: str = TIKTOK_SIGNUP_URL,
+    timeout: int = 120,
+    complete_birthday: bool = True,
+    birthday_timeout: float = 45.0,
+    email_timeout: float = 45.0,
+    password_timeout: float = 35.0,
+    submit_password: bool = True,
+    complete_otp: bool = True,
+    otp_wait_seconds: float = 30.0,
+    otp_screen_timeout: float = 120.0,
+    fail_on_captcha: bool = False,
+    complete_username: bool = True,
+    username_timeout: float = 45.0,
+    incognito: bool = True,
+    verify_proxy_ip: bool = True,
+    pause_between_accounts: float = 2.0,
+    reg_file_path: Path | None = None,
+    registered_log_path: Path | None = None,
+    failed_log_path: Path | None = None,
+    tracker=None,
+    log_path: Path | None = None,
+    on_tracker_updated=None,
+    on_reg_updated=None,
+    on_account_done=None,
+    on_progress=None,
+    stop_event=None,
+    controller: MuMuController | None = None,
+    relay_factory=None,
+) -> Option1BatchReport:
+    """Option 1 batch runner: clone 1 clean Template VM -> randomize device -> rotate static proxy via LocalProxyRelay -> signup -> delete temp VM."""
+    if not accounts:
+        raise MuMuError("Danh sách tài khoản đang trống.")
+    if not proxies:
+        raise MuMuError("Danh sách proxy tĩnh (proxies.txt) đang trống.")
+
+    ctrl = controller or MuMuController()
+    tpl_idx = str(template_index).strip()
+    if ctrl.get_vm_info(tpl_idx) is None:
+        raise MuMuError(f"Không tìm thấy máy ảo mẫu (Template VM) #{tpl_idx} trong MuMuPlayer.")
+
+    make_relay = relay_factory or (lambda initial: LocalProxyRelay(initial, listen_port=0, always_relay=True))
+    relay = make_relay(proxies[0])
+    relay.start()
+
+    results: list[Option1AccountResult] = []
+    total = len(accounts)
+    try:
+        for pos, entry in enumerate(accounts, start=1):
+            if stop_event is not None and stop_event.is_set():
+                if on_progress:
+                    on_progress("Đã nhận yêu cầu dừng batch Phương án 1.")
+                break
+
+            if len(entry) >= 4:
+                row_email, row_password, row_line, row_raw_line = entry[0], entry[1], entry[2], entry[3]
+            elif len(entry) == 3:
+                row_email, row_password, row_line = entry[0], entry[1], entry[2]
+                row_raw_line = row_line
+            elif len(entry) == 2:
+                row_email, row_password = entry[0], entry[1]
+                row_line = ""
+                row_raw_line = ""
+            else:
+                raise MuMuError(f"Dòng tài khoản #{pos} không hợp lệ.")
+
+            proxy = proxies[(pos - 1) % len(proxies)]
+            started_at = time.monotonic()
+            temp_vm_idx = ""
+            last_stage = S_START
+
+            def _prefixed_progress(msg: str, p: int = pos, t: int = total, em: str = row_email):
+                if on_progress is not None:
+                    on_progress(f"[{p}/{t} | {em}] {msg}")
+
+            def _track_stage(stage_key: str, _detail: str = ""):
+                nonlocal last_stage
+                last_stage = stage_key
+
+            _prefixed_progress(
+                f"Bắt đầu Phương án 1 với proxy {proxy.display_label} (proxy #{((pos - 1) % len(proxies)) + 1}/{len(proxies)})..."
+            )
+            try:
+                temp_vm_idx, _spec = ctrl.clone_template_vm(
+                    tpl_idx,
+                    randomize_device=True,
+                    on_progress=_prefixed_progress,
+                )
+                if temp_vm_idx == tpl_idx:
+                    raise MuMuError(f"Lỗi an toàn: chỉ số máy ảo clone trùng với Template #{tpl_idx}.")
+
+                session = open_mumu_chrome_signup(
+                    temp_vm_idx,
+                    url=url,
+                    timeout=timeout,
+                    complete_birthday=complete_birthday,
+                    birthday_timeout=birthday_timeout,
+                    email=row_email,
+                    password=row_password,
+                    registration_line=row_line,
+                    raw_reg_line=row_raw_line,
+                    reg_file_path=reg_file_path,
+                    failed_log_path=failed_log_path,
+                    email_timeout=email_timeout,
+                    password_timeout=password_timeout,
+                    submit_password=submit_password,
+                    complete_otp=complete_otp,
+                    otp_wait_seconds=otp_wait_seconds,
+                    otp_screen_timeout=otp_screen_timeout,
+                    fail_on_captcha=fail_on_captcha,
+                    complete_username=complete_username,
+                    username_timeout=username_timeout,
+                    incognito=incognito,
+                    cleanup_and_shutdown=True,
+                    delete_vm_after=True,
+                    proxy_config=proxy,
+                    proxy_relay=relay,
+                    verify_proxy_ip=verify_proxy_ip,
+                    tracker=tracker,
+                    log_path=log_path,
+                    on_tracker_updated=on_tracker_updated,
+                    on_reg_updated=on_reg_updated,
+                    on_progress=_prefixed_progress,
+                    on_stage=_track_stage,
+                    controller=ctrl,
+                )
+                succeeded = bool(session.username_submitted or (not complete_username and session.otp_submitted))
+                ip_match = re.search(r"IP:\s*([0-9a-fA-F:.]+)", session.proxy or "")
+                exit_ip = ip_match.group(1) if ip_match else ""
+                bday_txt = f"{session.birthday:%d/%m/%Y}" if session.birthday else ""
+
+                if succeeded and registered_log_path is not None:
+                    tiktok_pass = (row_password + "@123") if row_password else ""
+                    try:
+                        append_line_atomic(
+                            registered_log_path,
+                            f"{session.email}|{tiktok_pass}|{session.username}|{bday_txt}|{session.proxy}|Clone #{temp_vm_idx}",
+                        )
+                    except Exception:
+                        pass
+
+                acc_res = Option1AccountResult(
+                    index=pos,
+                    email=row_email,
+                    proxy_label=proxy.display_label,
+                    exit_ip=exit_ip,
+                    vm_index=temp_vm_idx,
+                    succeeded=succeeded,
+                    stage=session.last_stage or S_DONE,
+                    username=session.username,
+                    otp_code=session.otp_code,
+                    birthday=bday_txt,
+                    error="" if succeeded else "Chưa hoàn tất bước cuối.",
+                    duration_seconds=time.monotonic() - started_at,
+                )
+            except Exception as err:
+                if temp_vm_idx and temp_vm_idx != tpl_idx:
+                    try:
+                        if ctrl.get_vm_info(temp_vm_idx) is not None:
+                            ctrl.shutdown_and_delete_vm(temp_vm_idx, on_progress=_prefixed_progress)
+                    except Exception:
+                        pass
+                # Ensure failed line is recorded & consumed from reg.txt even if failure happened during clone before open_mumu_chrome_signup.
+                if not temp_vm_idx:
+                    if failed_log_path is not None and row_raw_line:
+                        try:
+                            append_unique_line_atomic(failed_log_path, row_raw_line)
+                        except Exception:
+                            pass
+                    if reg_file_path is not None and row_raw_line:
+                        try:
+                            remove_first_registration_line(reg_file_path, row_raw_line)
+                            if on_reg_updated is not None:
+                                on_reg_updated()
+                        except Exception:
+                            pass
+                acc_res = Option1AccountResult(
+                    index=pos,
+                    email=row_email,
+                    proxy_label=proxy.display_label,
+                    exit_ip="",
+                    vm_index=temp_vm_idx,
+                    succeeded=False,
+                    stage=last_stage,
+                    error=str(err),
+                    duration_seconds=time.monotonic() - started_at,
+                )
+                _prefixed_progress(f"THẤT BẠI tại bước {last_stage}: {err}")
+
+            results.append(acc_res)
+            if on_account_done is not None:
+                try:
+                    on_account_done(acc_res)
+                except Exception:
+                    pass
+            if pos < total and pause_between_accounts > 0:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                time.sleep(pause_between_accounts)
+    finally:
+        try:
+            relay.close()
+        except Exception:
+            pass
+
+    succeeded_count = sum(1 for r in results if r.succeeded)
+    failed_count = len(results) - succeeded_count
+    return Option1BatchReport(
+        template_index=tpl_idx,
+        total=len(results),
+        succeeded=succeeded_count,
+        failed=failed_count,
+        results=tuple(results),
+    )
+
+
 def _cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Mở máy ảo MuMuPlayer có sẵn (giữ nguyên proxy tĩnh), mở Chrome vào tiktok.com/signup, chọn ngày sinh, nhập Email, Password, OTP & Username."
+        description="Mở máy ảo MuMuPlayer có sẵn (hoặc chạy Phương án 1: Clone VM gốc + xoay proxy tĩnh + xóa VM tạm), mở Chrome vào tiktok.com/signup và tự đăng ký."
     )
     parser.add_argument("--list", action="store_true", help="Liệt kê các máy ảo MuMuPlayer hiện có.")
     parser.add_argument("--vm", dest="vm_index", help="Chỉ số máy ảo MuMuPlayer muốn mở (ví dụ: 1).")
     parser.add_argument("--all", action="store_true", help="Mở lần lượt tất cả máy ảo MuMuPlayer hiện có.")
+    parser.add_argument(
+        "--option1-batch",
+        action="store_true",
+        help="Chạy hàng loạt Phương án 1: Clone Template VM -> Random thiết bị -> Xoay proxy tĩnh (proxies.txt) qua LocalProxyRelay -> Đăng ký Chrome ẩn danh -> Xóa VM tạm.",
+    )
+    parser.add_argument(
+        "--template",
+        default="0",
+        help="Chỉ số máy ảo mẫu (Template VM) để clone khi chạy --option1-batch (mặc định: 0, KHÔNG bao giờ bị xóa).",
+    )
+    parser.add_argument(
+        "--proxies",
+        dest="proxies_file",
+        help="Đường dẫn tới file proxies.txt cho --option1-batch (mặc định: proxies.txt cùng thư mục với --reg).",
+    )
+    parser.add_argument(
+        "--fail-on-captcha",
+        action="store_true",
+        help="Đánh dấu thất bại ngay khi gặp CAPTCHA thay vì chờ người dùng giải tay.",
+    )
+    parser.add_argument(
+        "--otp-screen-timeout",
+        type=float,
+        default=120.0,
+        help="Thời gian chờ màn hình OTP sau khi bấm Sign up (giây, mặc định: 120).",
+    )
+    parser.add_argument(
+        "--report-json",
+        dest="report_json",
+        help="Lưu báo cáo chi tiết JSON sau khi chạy --option1-batch.",
+    )
     parser.add_argument("--url", default=TIKTOK_SIGNUP_URL, help=f"URL cần mở trên Chrome (mặc định: {TIKTOK_SIGNUP_URL}).")
     parser.add_argument("--timeout", type=int, default=120, help="Thời gian chờ Android khởi động (giây).")
     parser.add_argument(
@@ -4399,6 +4974,58 @@ def _cli_main(argv: list[str] | None = None) -> int:
             )
             bday_txt = f" | Birthday={session.birthday:%d/%m/%Y}" if session.birthday else ""
             print(f"OK: MuMu #{session.vm_index} ({session.vm_name}) | ADB={session.serial}{bday_txt}")
+            return 0
+
+        if args.option1_batch:
+            if not args.reg_file:
+                raise MuMuError("Cần truyền --reg <đường_dẫn_reg.txt> khi chạy --option1-batch.")
+            from excel_tracker import AccountTracker
+            from profile_manager import read_all_registrations
+
+            reg_path = Path(args.reg_file).resolve()
+            proxies_path = (
+                Path(args.proxies_file).resolve()
+                if args.proxies_file
+                else (reg_path.parent / "proxies.txt")
+            )
+            if not proxies_path.is_file():
+                raise MuMuError(f"Không tìm thấy file proxy tĩnh: {proxies_path}")
+            proxies = parse_proxies_text(proxies_path.read_text(encoding="utf-8-sig"))
+            rows = read_all_registrations(reg_path)
+            accounts = [(r.exact_email, r.password, r.clean_line, r.raw_line) for r in rows]
+
+            data_dir = reg_path.parent / "data"
+            cli_tracker = AccountTracker(data_dir)
+            report = run_mumu_chrome_option1_batch(
+                accounts=accounts,
+                proxies=proxies,
+                template_index=args.template,
+                url=args.url,
+                timeout=args.timeout,
+                complete_birthday=not args.no_birthday,
+                submit_password=not args.no_submit_password,
+                complete_otp=not args.no_otp,
+                otp_screen_timeout=args.otp_screen_timeout,
+                fail_on_captcha=args.fail_on_captcha,
+                complete_username=not args.no_username,
+                incognito=not args.no_incognito,
+                reg_file_path=reg_path,
+                registered_log_path=data_dir / "registered.txt",
+                failed_log_path=data_dir / "failed.txt",
+                tracker=cli_tracker,
+                log_path=data_dir / "run.log",
+                on_progress=print,
+                controller=ctrl,
+            )
+            if args.report_json:
+                out_json = Path(args.report_json).resolve()
+                out_json.parent.mkdir(parents=True, exist_ok=True)
+                out_json.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+            print(
+                f"=== KẾT QUẢ PHƯƠNG ÁN 1 === Tổng: {report.total} | "
+                f"Thành công: {report.succeeded} ({report.success_rate:.1f}%) | "
+                f"Thất bại: {report.failed} ({report.failure_rate:.1f}%)"
+            )
             return 0
 
         cli_accounts: list[tuple[str, str, str, str]] | None = None

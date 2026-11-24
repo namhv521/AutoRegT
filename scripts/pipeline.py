@@ -108,19 +108,30 @@ def run_account_pipeline(
             cleanup_mod.run(ctx)
             cleanup_done = True
 
-        if ctx.username_submitted:
+        if ctx.username_submitted or ctx.account_created_without_username:
             ctx.last_stage = S_DONE
-            if ctx.step_recorder is not None:
+            if ctx.username_submitted:
                 done_note = f"Hoàn tất đăng ký trên MuMu #{ctx.vm_index} | OTP: {ctx.otp_code} | Username: @{ctx.username}"
-                if ctx.vm_deleted:
-                    done_note += " | Đã xóa máy ảo tạm"
-                ctx.step_recorder.finish_success(done_note)
+                clear_u = False
+                reg_username = ctx.username
+            else:
+                err_suffix = f" ({ctx.username_error})" if ctx.username_error else ""
+                done_note = (
+                    f"Hoàn tất đăng ký trên MuMu #{ctx.vm_index} | OTP: {ctx.otp_code} | "
+                    f"Lỗi bước tạo Username{err_suffix} — không ghi Username vào Excel"
+                )
+                clear_u = True
+                reg_username = ""
+            if ctx.vm_deleted:
+                done_note += " | Đã xóa máy ảo tạm"
+            if ctx.step_recorder is not None:
+                ctx.step_recorder.finish_success(done_note, clear_username=clear_u)
             if ctx.registered_log_path is not None and ctx.email:
                 bday_txt = f"{ctx.birthday:%d/%m/%Y}" if ctx.birthday else ""
                 try:
                     append_line_atomic(
                         ctx.registered_log_path,
-                        f"{ctx.email}|{tiktok_password}|{ctx.username}|{bday_txt}|{ctx.proxy_label}|Clone #{ctx.vm_index}",
+                        f"{ctx.email}|{tiktok_password}|{reg_username}|{bday_txt}|{ctx.proxy_label}|Clone #{ctx.vm_index}",
                     )
                 except Exception:
                     pass
@@ -277,7 +288,7 @@ def run_batch_pipeline(
                     on_reg_updated=on_reg_updated,
                     sleep_fn=sleep_fn,
                 )
-                succeeded = bool(ctx.username_submitted)
+                succeeded = bool(ctx.username_submitted or ctx.account_created_without_username)
                 bday_txt = f"{ctx.birthday:%d/%m/%Y}" if ctx.birthday else ""
                 acc_res = Option1AccountResult(
                     index=pos,
@@ -287,7 +298,7 @@ def run_batch_pipeline(
                     vm_index=ctx.vm_index,
                     succeeded=succeeded,
                     stage=ctx.last_stage,
-                    username=ctx.username,
+                    username=ctx.username if ctx.username_submitted else "",
                     otp_code=ctx.otp_code,
                     birthday=bday_txt,
                     error="" if succeeded else "Chưa hoàn tất bước cuối.",

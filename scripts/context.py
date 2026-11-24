@@ -89,6 +89,8 @@ class ActionContext:
     otp_submitted: bool = False
     username: str = ""
     username_submitted: bool = False
+    account_created_without_username: bool = False
+    username_error: str = ""
     vm_deleted: bool = False
     last_stage: str = S_START
 

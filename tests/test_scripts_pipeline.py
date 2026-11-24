@@ -267,6 +267,91 @@ class ScriptsPipelineTests(unittest.TestCase):
             self.assertEqual(reg_path.read_text(encoding="utf-8").splitlines(), [r2, r3])
             self.assertEqual(failed_path.read_text(encoding="utf-8").splitlines(), [r1])
 
+    def test_username_step_error_after_otp_marks_success_with_blank_username_in_excel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            reg_path = tmp_path / "reg.txt"
+            failed_path = tmp_path / "failed.txt"
+            registered_path = tmp_path / "registered.txt"
+            log_path = tmp_path / "run.log"
+            tracker = AccountTracker(tmp_path / "data")
+
+            row_err = "UserNoName@outlook.com|pw1|TOK1|CID1"
+            row_ok = "UserWithName@outlook.com|pw2|TOK2|CID2"
+            reg_path.write_text(f"{row_err}\n{row_ok}\n", encoding="utf-8")
+            p1 = parse_proxy_line("183.81.64.126:43437:u1:p1")
+
+            class _FakeRelay:
+                def __init__(self, initial):
+                    self.port = 18888
+                def start(self):
+                    return self
+                def set_upstream(self, proxy):
+                    pass
+                def close(self):
+                    pass
+
+            otp_xml = (
+                '<hierarchy>'
+                '<node text="Enter 6-digit code" class="android.widget.TextView" bounds="[50,180][650,240]" />'
+                '<node class="android.widget.EditText" bounds="[64,410][176,506]" />'
+                '</hierarchy>'
+            )
+            ctrl = Mock(spec=mumu.MuMuController)
+            ctrl.get_vm_info.side_effect = lambda idx: mumu.MuMuVMInfo(index="0", name="Template") if idx == "0" else None
+            ctrl.clone_template_vm.side_effect = [
+                ("1", {"brand": "Xiaomi", "model": "Redmi Note 12", "imei": "864219000000001"}),
+                ("2", {"brand": "OPPO", "model": "Reno8 T", "imei": "864219000000002"}),
+            ]
+            ctrl.ensure_vm_running.side_effect = lambda idx, **kw: (f"127.0.0.1:{16400 + int(idx)}", f"Clone-{idx}")
+            ctrl.attach_local_relay_proxy.return_value = "183.81.64.126"
+            ctrl.open_chrome_incognito_url.return_value = "com.android.chromium"
+            ctrl.complete_chrome_birthday_page.return_value = date(1999, 5, 10)
+            ctrl.complete_chrome_email_page.return_value = True
+            ctrl.complete_chrome_password_page.return_value = (True, True)
+            ctrl.dump_ui_xml.return_value = otp_xml
+            ctrl.complete_chrome_otp_page.return_value = True
+            ctrl.complete_chrome_username_page.side_effect = [
+                mumu.MuMuError("TikTok báo phiên đăng ký đã hết hạn (Login expired)."),
+                ("zusernameab12cd34", True),
+            ]
+            ctrl.close_all_apps_and_clear_chrome.return_value = None
+            ctrl.shutdown_and_delete_vm.return_value = None
+
+            step07 = importlib.import_module("scripts.07_doc_ma_otp")
+            with patch.object(step07, "read_otp_from_socialautopro_headless", side_effect=["123456", "654321"]):
+                report = run_batch_pipeline(
+                    accounts=[
+                        ("UserNoName@outlook.com", "pw1", row_err, row_err),
+                        ("UserWithName@outlook.com", "pw2", row_ok, row_ok),
+                    ],
+                    proxies=[p1],
+                    template_index="0",
+                    action_delay_range=(0.0, 0.0),
+                    pause_between_accounts=0.0,
+                    reg_file_path=reg_path,
+                    registered_log_path=registered_path,
+                    failed_log_path=failed_path,
+                    tracker=tracker,
+                    log_path=log_path,
+                    controller=ctrl,
+                    relay_factory=_FakeRelay,
+                    sleep_fn=lambda _s: None,
+                )
+
+            self.assertEqual(report.total, 2)
+            self.assertEqual(report.succeeded, 2)
+            self.assertEqual(report.failed, 0)
+            self.assertFalse(failed_path.exists())
+
+            rec_err = tracker.get("UserNoName@outlook.com")
+            self.assertEqual(rec_err["reg_result"], "Thành công")
+            self.assertEqual(rec_err["username"], "")
+
+            rec_ok = tracker.get("UserWithName@outlook.com")
+            self.assertEqual(rec_ok["reg_result"], "Thành công")
+            self.assertEqual(rec_ok["username"], "@zusernameab12cd34")
+
 
 if __name__ == "__main__":
     unittest.main()

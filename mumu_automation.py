@@ -3163,8 +3163,6 @@ class MuMuController:
         for attempt in range(1, 4):
             candidate = username if (username and attempt == 1) else generate_mumu_username()
             chosen_username = candidate
-            if on_field_update:
-                on_field_update({"username": chosen_username})
 
             wait_before_type = _random_human_delay(2.0, 5.0)
             if on_progress:
@@ -3197,8 +3195,6 @@ class MuMuController:
             typed_val = (after_type.username_input_text or "").strip().lstrip("@")
             if typed_val and typed_val.lower().startswith("zusername"):
                 chosen_username = typed_val
-                if on_field_update:
-                    on_field_update({"username": chosen_username})
 
             wait_before_signup = _random_human_delay(2.0, 5.0)
             if on_progress:
@@ -3239,6 +3235,8 @@ class MuMuController:
                 self._tap_rect(serial, post.signup_button_bounds)
                 time.sleep(3.0)
 
+            if on_field_update:
+                on_field_update({"username": chosen_username})
             if on_progress:
                 on_progress(f"Đã đặt username @{chosen_username} và nhấn nút 'Sign up' thành công.")
             return chosen_username, True
@@ -4129,7 +4127,16 @@ class _MuMuStepTracker:
         except Exception:
             pass
 
-    def _upsert(self, *, stage_text: str, reusable: str, reg_result: str, live_status: str, note: str) -> None:
+    def _upsert(
+        self,
+        *,
+        stage_text: str,
+        reusable: str,
+        reg_result: str,
+        live_status: str,
+        note: str,
+        clear_username: bool = False,
+    ) -> None:
         if self.tracker is None or not self.email:
             return
         try:
@@ -4138,7 +4145,7 @@ class _MuMuStepTracker:
             self.tracker.upsert(
                 self.email,
                 tiktok_password=self.tiktok_password,
-                username=self.username or None,
+                username=("" if clear_username else (self.username or None)),
                 birthday=self.birthday or None,
                 proxy=self.proxy or None,
                 profile_id=self.profile_id or None,
@@ -4185,10 +4192,12 @@ class _MuMuStepTracker:
             f"{detail or stage_label(stage_key)}"
         )
 
-    def finish_success(self, note: str = "") -> None:
+    def finish_success(self, note: str = "", *, clear_username: bool = False) -> None:
         from excel_tracker import LIVE_NEW, channel_url, normalize_username, now_text
         from registration_stages import REUSE_DONE, stage_label
 
+        if clear_username:
+            self.username = ""
         self.stage_key = S_DONE
         ts_hms = now_text()[11:]
         stage_text = f"[{ts_hms}] {stage_label(S_DONE)}"
@@ -4198,6 +4207,7 @@ class _MuMuStepTracker:
             reg_result="Thành công",
             live_status=LIVE_NEW,
             note=note,
+            clear_username=clear_username,
         )
         norm_u = normalize_username(self.username)
         link = channel_url(norm_u)

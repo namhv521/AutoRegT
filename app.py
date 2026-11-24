@@ -89,6 +89,14 @@ from proxy_relay import (
     parse_proxies_text,
     rotate_next_proxy,
 )
+from xoay_exe_controller import (
+    DEFAULT_XOAY_EXE_PATH,
+    DEFAULT_XOAY_NETWORK,
+    DEFAULT_XOAY_TTL_SECONDS,
+    XOAY_NETWORK_ITEMS,
+    XoayExeController,
+    XoayExeError,
+)
 
 
 BASE = Path(__file__).resolve().parent
@@ -140,22 +148,87 @@ class App:
         self.registration_status = tk.StringVar(value=f"Tệp: {BASE / 'reg.txt'}")
         ttk.Label(registration_actions, textvariable=self.registration_status).pack(side="left", padx=4)
 
-        # Right: Static Proxies (proxies.txt)
-        proxy_box = ttk.LabelFrame(top_grid, text="Danh sách Proxy tĩnh (proxies.txt)", padding=8)
+        # Right: Proxy mode selector (Static proxies.txt OR Rotating Xoay.exe)
+        proxy_box = ttk.LabelFrame(top_grid, text="Cấu hình Proxy (Proxy tĩnh / Proxy xoay Xoay.exe)", padding=8)
         proxy_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        mode_row = ttk.Frame(proxy_box)
+        mode_row.pack(fill="x", pady=(0, 4))
+        self.proxy_mode_var = tk.StringVar(value="static")
+        ttk.Radiobutton(
+            mode_row,
+            text="Proxy tĩnh (proxies.txt)",
+            variable=self.proxy_mode_var,
+            value="static",
+            command=self._on_proxy_mode_changed,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            mode_row,
+            text="Proxy xoay (Xoay.exe — FPT, 10 phút)",
+            variable=self.proxy_mode_var,
+            value="xoay_exe",
+            command=self._on_proxy_mode_changed,
+        ).pack(side="left", padx=(12, 0))
+
+        # Static proxy sub-panel
+        self.static_proxy_frame = ttk.Frame(proxy_box)
         ttk.Label(
-            proxy_box,
-            text="Mỗi dòng 1 proxy HTTP/SOCKS5: ip:port:user:pass hoặc ip:port\n"
-                 "Tự xoay vòng cho từng email trên máy ảo tạm (clone từ Template #0).",
+            self.static_proxy_frame,
+            text="Mỗi dòng 1 proxy HTTP/SOCKS5: ip:port:user:pass hoặc ip:port",
         ).pack(anchor="w")
-        self.proxy_input = tk.Text(proxy_box, height=4, wrap="none", font=("Consolas", 10))
-        self.proxy_input.pack(fill="x", pady=(4, 6))
-        proxy_actions = ttk.Frame(proxy_box)
+        self.proxy_input = tk.Text(self.static_proxy_frame, height=3, wrap="none", font=("Consolas", 10))
+        self.proxy_input.pack(fill="x", pady=(3, 4))
+        proxy_actions = ttk.Frame(self.static_proxy_frame)
         proxy_actions.pack(fill="x")
         ttk.Button(proxy_actions, text="Đọc proxies.txt", command=self.load_proxy_file).pack(side="left")
         ttk.Button(proxy_actions, text="Lưu vào proxies.txt", command=self.save_proxy_file).pack(side="left", padx=6)
         self.proxy_status = tk.StringVar(value="Chưa dùng proxy (chạy mạng trực tiếp)")
-        ttk.Label(proxy_actions, textvariable=self.proxy_status, wraplength=260).pack(side="left", padx=4)
+        ttk.Label(proxy_actions, textvariable=self.proxy_status, wraplength=240).pack(side="left", padx=4)
+
+        # Rotating Xoay.exe sub-panel
+        self.xoay_proxy_frame = ttk.Frame(proxy_box)
+        xoay_r1 = ttk.Frame(self.xoay_proxy_frame)
+        xoay_r1.pack(fill="x", pady=(2, 3))
+        ttk.Label(xoay_r1, text="Key Xoay.exe:").pack(side="left")
+        self.xoay_key_var = tk.StringVar(value="")
+        ttk.Entry(xoay_r1, textvariable=self.xoay_key_var, font=("Consolas", 10)).pack(
+            side="left", fill="x", expand=True, padx=(6, 0)
+        )
+
+        xoay_r2 = ttk.Frame(self.xoay_proxy_frame)
+        xoay_r2.pack(fill="x", pady=(0, 3))
+        ttk.Label(xoay_r2, text="File Xoay.exe:").pack(side="left")
+        self.xoay_exe_var = tk.StringVar(value=str(DEFAULT_XOAY_EXE_PATH))
+        ttk.Entry(xoay_r2, textvariable=self.xoay_exe_var, font=("Consolas", 9)).pack(
+            side="left", fill="x", expand=True, padx=(6, 0)
+        )
+
+        xoay_r3 = ttk.Frame(self.xoay_proxy_frame)
+        xoay_r3.pack(fill="x", pady=(0, 3))
+        ttk.Label(xoay_r3, text="Mạng:").pack(side="left")
+        self.xoay_network_var = tk.StringVar(value=DEFAULT_XOAY_NETWORK)
+        ttk.Combobox(
+            xoay_r3,
+            textvariable=self.xoay_network_var,
+            values=list(XOAY_NETWORK_ITEMS),
+            state="readonly",
+            width=9,
+        ).pack(side="left", padx=(4, 8))
+        ttk.Label(xoay_r3, text="Tỉnh: Bất kì (0.Random) | Sống (s):").pack(side="left")
+        self.xoay_ttl_var = tk.IntVar(value=DEFAULT_XOAY_TTL_SECONDS)
+        ttk.Spinbox(xoay_r3, from_=60, to=3600, increment=60, textvariable=self.xoay_ttl_var, width=5).pack(
+            side="left", padx=(4, 0)
+        )
+
+        xoay_r4 = ttk.Frame(self.xoay_proxy_frame)
+        xoay_r4.pack(fill="x")
+        ttk.Button(xoay_r4, text="💾 Lưu cấu hình Xoay", command=self.save_xoay_settings).pack(side="left")
+        self.test_xoay_button = ttk.Button(xoay_r4, text="🔄 Test xoay 1 proxy", command=self.test_xoay_proxy)
+        self.test_xoay_button.pack(side="left", padx=6)
+        self.xoay_status = tk.StringVar(value="Xong 1 acc & tắt MuMu → tự xoay IP FPT mới.")
+        ttk.Label(xoay_r4, textvariable=self.xoay_status, wraplength=220).pack(side="left", padx=4)
+
+        self._on_proxy_mode_changed(save=False)
 
         # Automation & Excel Control Panel
         auto_panel = ttk.LabelFrame(frame, text="Điều khiển Tự động Hàng loạt & Theo dõi Excel", padding=8)
@@ -366,6 +439,7 @@ class App:
         self.refresh()
         self.load_registration_file()
         self.load_proxy_file()
+        self.load_xoay_settings()
         self.load_browser_engine_settings()
         self.refresh_mumu_vms(async_load=True)
         self.root.after(150, self.poll_birthday_results)
@@ -528,6 +602,107 @@ class App:
             temp = Path(handle.name)
         os.replace(temp, path)
 
+    def _on_proxy_mode_changed(self, save: bool = True):
+        mode = self.proxy_mode_var.get() if hasattr(self, "proxy_mode_var") else "static"
+        if hasattr(self, "static_proxy_frame") and hasattr(self, "xoay_proxy_frame"):
+            if mode == "xoay_exe":
+                self.static_proxy_frame.pack_forget()
+                self.xoay_proxy_frame.pack(fill="x", expand=True)
+            else:
+                self.xoay_proxy_frame.pack_forget()
+                self.static_proxy_frame.pack(fill="x", expand=True)
+        if save:
+            try:
+                settings = self._read_settings()
+                settings["proxy_mode"] = mode
+                self._write_settings(settings)
+            except OSError:
+                pass
+
+    def load_xoay_settings(self):
+        settings = self._read_settings()
+        mode = str(settings.get("proxy_mode", "static")).strip().lower()
+        if mode not in ("static", "xoay_exe"):
+            mode = "static"
+        if hasattr(self, "proxy_mode_var"):
+            self.proxy_mode_var.set(mode)
+        if hasattr(self, "xoay_key_var"):
+            self.xoay_key_var.set(str(settings.get("xoay_key", "")).strip())
+        if hasattr(self, "xoay_exe_var"):
+            exe_val = str(settings.get("xoay_exe_path", str(DEFAULT_XOAY_EXE_PATH))).strip() or str(DEFAULT_XOAY_EXE_PATH)
+            self.xoay_exe_var.set(exe_val)
+        if hasattr(self, "xoay_network_var"):
+            net = str(settings.get("xoay_network", DEFAULT_XOAY_NETWORK)).strip()
+            self.xoay_network_var.set(net if net in XOAY_NETWORK_ITEMS else DEFAULT_XOAY_NETWORK)
+        if hasattr(self, "xoay_ttl_var"):
+            try:
+                ttl = int(settings.get("xoay_ttl_seconds", DEFAULT_XOAY_TTL_SECONDS))
+            except (TypeError, ValueError):
+                ttl = DEFAULT_XOAY_TTL_SECONDS
+            self.xoay_ttl_var.set(max(60, ttl))
+        self._on_proxy_mode_changed(save=False)
+
+    def save_xoay_settings(self):
+        settings = self._read_settings()
+        settings["proxy_mode"] = self.proxy_mode_var.get() if hasattr(self, "proxy_mode_var") else "static"
+        settings["xoay_key"] = self.xoay_key_var.get().strip() if hasattr(self, "xoay_key_var") else ""
+        settings["xoay_exe_path"] = (
+            self.xoay_exe_var.get().strip() if hasattr(self, "xoay_exe_var") else str(DEFAULT_XOAY_EXE_PATH)
+        )
+        settings["xoay_network"] = (
+            self.xoay_network_var.get().strip() if hasattr(self, "xoay_network_var") else DEFAULT_XOAY_NETWORK
+        )
+        try:
+            ttl = max(60, int(self.xoay_ttl_var.get() or DEFAULT_XOAY_TTL_SECONDS))
+        except (TypeError, ValueError):
+            ttl = DEFAULT_XOAY_TTL_SECONDS
+        settings["xoay_ttl_seconds"] = ttl
+        try:
+            self._write_settings(settings)
+        except OSError as err:
+            messagebox.showerror("Không lưu được cấu hình Xoay.exe", str(err), parent=self.root)
+            return
+        if hasattr(self, "xoay_status"):
+            self.xoay_status.set(f"Đã lưu (Mạng {settings['xoay_network']} | Tỉnh bất kì | {ttl}s).")
+
+    def test_xoay_proxy(self):
+        key = self.xoay_key_var.get().strip() if hasattr(self, "xoay_key_var") else ""
+        exe_path = self.xoay_exe_var.get().strip() if hasattr(self, "xoay_exe_var") else str(DEFAULT_XOAY_EXE_PATH)
+        net = self.xoay_network_var.get().strip() if hasattr(self, "xoay_network_var") else DEFAULT_XOAY_NETWORK
+        try:
+            ttl = max(60, int(self.xoay_ttl_var.get() or DEFAULT_XOAY_TTL_SECONDS))
+        except (TypeError, ValueError):
+            ttl = DEFAULT_XOAY_TTL_SECONDS
+        if not key:
+            messagebox.showinfo("Chưa nhập Key", "Hãy nhập Key Xoay.exe trước khi test.", parent=self.root)
+            return
+        self.save_xoay_settings()
+        if hasattr(self, "xoay_status"):
+            self.xoay_status.set("Đang mở Xoay.exe và xoay thử 1 proxy...")
+
+        def _worker():
+            ctrl = XoayExeController(exe_path=exe_path, network=net, province_index=0, ttl_seconds=ttl)
+            try:
+                res = ctrl.rotate_proxy(
+                    key,
+                    network=net,
+                    province_index=0,
+                    ttl_seconds=ttl,
+                    max_retries=1,
+                    on_progress=lambda m: self._emit_ui("progress", m),
+                )
+                msg = f"OK: {res.display_label}"
+                self.root.after(0, lambda: self.xoay_status.set(msg))
+                self.root.after(0, lambda: self.notice.set(msg))
+            except (XoayExeError, OSError) as err:
+                err_msg = str(err)
+                self.root.after(0, lambda: self.xoay_status.set(f"Lỗi: {err_msg}"))
+                self.root.after(0, lambda: messagebox.showerror("Lỗi Xoay.exe", err_msg, parent=self.root))
+            finally:
+                ctrl.close()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def load_browser_engine_settings(self):
         settings = self._read_settings()
         engine_key = str(settings.get("browser_engine", ENGINE_MUMU_CHROME)).strip()
@@ -641,16 +816,52 @@ class App:
                 )
                 return
 
-        proxy_path = BASE / "proxies.txt"
-        static_proxies = []
-        if proxy_path.exists():
-            try:
-                static_proxies = parse_proxies_text(proxy_path.read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeError, ValueError) as err:
-                messagebox.showerror("Lỗi định dạng proxies.txt", str(err), parent=self.root)
-                return
+        proxy_mode = self.proxy_mode_var.get() if hasattr(self, "proxy_mode_var") else "static"
+        use_xoay_mode = proxy_mode == "xoay_exe"
 
-        use_option1 = bool(reg_accounts and static_proxies)
+        static_proxies = []
+        xoay_key = ""
+        xoay_exe_path = str(DEFAULT_XOAY_EXE_PATH)
+        xoay_network = DEFAULT_XOAY_NETWORK
+        xoay_ttl = DEFAULT_XOAY_TTL_SECONDS
+
+        if use_xoay_mode:
+            xoay_key = self.xoay_key_var.get().strip() if hasattr(self, "xoay_key_var") else ""
+            xoay_exe_path = (
+                self.xoay_exe_var.get().strip() if hasattr(self, "xoay_exe_var") else str(DEFAULT_XOAY_EXE_PATH)
+            )
+            xoay_network = (
+                self.xoay_network_var.get().strip() if hasattr(self, "xoay_network_var") else DEFAULT_XOAY_NETWORK
+            )
+            try:
+                xoay_ttl = max(60, int(self.xoay_ttl_var.get() or DEFAULT_XOAY_TTL_SECONDS))
+            except (TypeError, ValueError):
+                xoay_ttl = DEFAULT_XOAY_TTL_SECONDS
+            if not xoay_key:
+                messagebox.showerror(
+                    "Chưa nhập Key Xoay.exe",
+                    "Bạn đang chọn chế độ Proxy xoay (Xoay.exe) nhưng chưa nhập Key. Hãy dán Key rồi bấm Lưu cấu hình Xoay.",
+                    parent=self.root,
+                )
+                return
+            if not Path(xoay_exe_path).is_file():
+                messagebox.showerror(
+                    "Không tìm thấy Xoay.exe",
+                    f"Không tìm thấy file Xoay.exe tại:\n{xoay_exe_path}",
+                    parent=self.root,
+                )
+                return
+            self.save_xoay_settings()
+        else:
+            proxy_path = BASE / "proxies.txt"
+            if proxy_path.exists():
+                try:
+                    static_proxies = parse_proxies_text(proxy_path.read_text(encoding="utf-8-sig"))
+                except (OSError, UnicodeError, ValueError) as err:
+                    messagebox.showerror("Lỗi định dạng proxies.txt", str(err), parent=self.root)
+                    return
+
+        use_option1 = bool(reg_accounts and (use_xoay_mode or static_proxies))
         template_idx = (selected_idx if (selected_idx and selected_idx != "__ALL__") else "0")
 
         # Không import trước toàn bộ reg.txt vào bảng; chỉ import lần lượt từng email khi tới lượt chạy.
@@ -663,7 +874,12 @@ class App:
 
         self.stop_batch_requested = False
         self._set_controls_busy(True, is_batch=bool(run_all and use_option1))
-        if use_option1:
+        if use_option1 and use_xoay_mode:
+            self.notice.set(
+                f"Phương án 1 (Proxy Xoay Xoay.exe — Mạng {xoay_network}, Tỉnh bất kì, sống {xoay_ttl}s): "
+                f"Clone Template #{template_idx} → chạy lần lượt {len(reg_accounts)} email → xong 1 acc & tắt MuMu sẽ tự xoay IP mới..."
+            )
+        elif use_option1:
             self.notice.set(
                 f"Phương án 1: Clone Template MuMu #{template_idx} → Random thiết bị → xoay {len(static_proxies)} proxy tĩnh "
                 f"(proxies.txt) cho {len(reg_accounts)} email → Chrome ẩn danh → xóa VM tạm sau mỗi acc..."
@@ -732,6 +948,11 @@ class App:
                     report = run_batch_pipeline(
                         accounts=reg_accounts,
                         proxies=static_proxies,
+                        proxy_mode="xoay_exe" if use_xoay_mode else "static",
+                        xoay_exe_path=xoay_exe_path,
+                        xoay_key=xoay_key,
+                        xoay_network=xoay_network,
+                        xoay_ttl_seconds=xoay_ttl,
                         template_index=template_idx,
                         url=TIKTOK_SIGNUP_URL,
                         otp_screen_timeout=float(self.captcha_wait_var.get() if hasattr(self, "captcha_wait_var") else 120),

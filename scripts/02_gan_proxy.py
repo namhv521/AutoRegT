@@ -1,4 +1,4 @@
-"""Hành động 02: Gắn proxy tĩnh vào máy ảo MuMuPlayer qua Local Proxy Relay + adb reverse."""
+"""Hành động 02: Lấy/xoay proxy (nếu dùng Xoay.exe) và gắn proxy vào máy ảo MuMuPlayer qua Local Proxy Relay + adb reverse."""
 
 from __future__ import annotations
 
@@ -9,7 +9,18 @@ ACTION_NAME = "02_gan_proxy"
 
 
 def run(ctx: ActionContext) -> ActionContext:
-    """Chuyển upstream proxy tĩnh, gắn vào máy ảo và xác nhận IP thoát thật."""
+    """Lấy proxy mới từ Xoay.exe (nếu bật chế độ Xoay.exe) hoặc dùng proxy tĩnh, gắn vào máy ảo và xác nhận IP thoát thật."""
+    if ctx.xoay_controller is not None and ctx.proxy is None:
+        xoay_res = ctx.xoay_controller.rotate_proxy(
+            ctx.xoay_key,
+            network=ctx.xoay_network,
+            province_index=0,
+            ttl_seconds=ctx.xoay_ttl_seconds,
+            on_progress=ctx.on_progress,
+        )
+        ctx.proxy = xoay_res.proxy
+        ctx.xoay_label = xoay_res.display_label
+
     if ctx.proxy is not None:
         relay = ctx.proxy_relay
         if relay is None:
@@ -31,7 +42,10 @@ def run(ctx: ActionContext) -> ActionContext:
         )
         ctx.exit_ip = exit_ip
         ip_part = f" | IP: {exit_ip}" if exit_ip else ""
-        ctx.proxy_label = f"{ctx.proxy.display_label}{ip_part} (MuMu #{ctx.vm_index})"
+        if ctx.xoay_label:
+            ctx.proxy_label = f"Xoay.exe ({ctx.xoay_network}){ip_part} (MuMu #{ctx.vm_index})"
+        else:
+            ctx.proxy_label = f"{ctx.proxy.display_label}{ip_part} (MuMu #{ctx.vm_index})"
     else:
         try:
             detected = ctx.controller.detect_vm_proxy_label(ctx.vm_index, ctx.vm_name, ctx.serial)

@@ -27,16 +27,18 @@ python app.py
   ```
 - Bấm **Lưu vào reg.txt**.
 
-### Bước B — Nhập danh sách Proxy tĩnh (`proxies.txt`) (ô bên phải)
-- Phần ProxyXoay đã được **xóa bỏ hoàn toàn**.
-- Dán danh sách proxy tĩnh (HTTP / HTTPS / SOCKS5), mỗi dòng 1 proxy:
-  ```text
-  183.81.64.126:43437:user1:pass1
-  113.186.153.153:14552:user2:pass2
-  ```
-  *(Hoặc dạng không mật khẩu `ip:port`)*
-- Bấm **Lưu vào proxies.txt**.
-- Khi chạy, công cụ sẽ tự xoay vòng danh sách proxy này (`Proxy 1 → Proxy 2 → ... → quay lại Proxy 1`), gắn tự động vào từng máy ảo tạm qua **Local Proxy Relay + `adb reverse`** và **kiểm tra IP thoát thực tế** trước khi mở Chrome (nếu proxy chết sẽ tự dừng acc đó để không lộ IP thật).
+### Bước B — Chọn chế độ Proxy (ô bên phải)
+Ứng dụng hỗ trợ **2 chế độ Proxy** chuyển đổi bằng 2 nút tròn ở trên cùng ô bên phải:
+
+1. **Chế độ 1 — `Proxy tĩnh (proxies.txt)`:**
+   - Dán danh sách proxy tĩnh (HTTP / HTTPS / SOCKS5), mỗi dòng 1 proxy (`ip:port:user:pass` hoặc `ip:port`) rồi bấm **Lưu vào proxies.txt**.
+   - Tool tự xoay vòng danh sách proxy này qua **Local Proxy Relay + `adb reverse`** và xác nhận IP thoát thật trước khi mở Chrome.
+
+2. **Chế độ 2 — `Proxy xoay (Xoay.exe — FPT, 10 phút)`:**
+   - Nhập **Key Xoay.exe**, kiểm tra đường dẫn `C:\Users\Lenovo\Downloads\ProxyXoay\ProxyXoay\Xoay.exe`.
+   - Chọn **Mạng: `FPT`**, **Tỉnh: Bất kì (`0.Random`)**, **Sống: `600` giây (10 phút)** rồi bấm **💾 Lưu cấu hình Xoay** (có thể bấm **🔄 Test xoay 1 proxy** để thử key ngay).
+   - Khi chạy hàng loạt: mỗi email sẽ tự mở `Xoay.exe`, đặt `Time Quay = 600s` (10 phút), tick `Chọn mạng = FPT`, chọn tỉnh bất kì (`0.Random`), lấy proxy mới rồi gắn vào máy ảo tạm; **ngay sau khi đăng ký xong 1 tài khoản và tắt/xóa xong MuMuPlayer**, vòng lặp sẽ tự vào `Xoay.exe` xoay sang 1 proxy FPT mới cho tài khoản tiếp theo.
+   - Nếu key bị lỗi/hết hạn, tool sẽ dừng ngay và **giữ nguyên toàn bộ email chưa chạy trong `reg.txt`**.
 
 ### Bước C — Chọn đúng Máy ảo mẫu (Template VM)
 - Ở mục **Môi trường chạy**: chọn **`MuMuPlayer có sẵn + Chrome`**.

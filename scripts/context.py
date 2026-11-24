@@ -50,10 +50,15 @@ class ActionContext:
     registration_line: str = ""
     raw_reg_line: str = ""
 
-    # Proxy tĩnh & Local Proxy Relay
+    # Proxy tĩnh & Local Proxy Relay (hoặc Proxy xoay qua Xoay.exe)
     proxy: ProxyConfig | None = None
     proxy_relay: LocalProxyRelay | None = None
     verify_proxy_ip: bool = True
+    xoay_controller: Any = None
+    xoay_key: str = ""
+    xoay_network: str = "FPT"
+    xoay_ttl_seconds: int = 600
+    xoay_label: str = ""
 
     # Cấu hình thời gian & tùy chọn
     url: str = TIKTOK_SIGNUP_URL

@@ -27,6 +27,13 @@ from profile_manager import (
 from proxy_relay import LocalProxyRelay, ProxyConfig, parse_proxies_text
 from registration_stages import S_DONE
 from scripts.context import ActionContext, wait_between_actions
+from xoay_exe_controller import (
+    DEFAULT_XOAY_EXE_PATH,
+    DEFAULT_XOAY_NETWORK,
+    DEFAULT_XOAY_TTL_SECONDS,
+    XoayExeController,
+    XoayExeError,
+)
 
 # Thứ tự chạy chuẩn từ bước 01 đến bước 09 (bước 10 luôn chạy để dọn dẹp & xóa VM tạm).
 MAIN_ACTION_MODULES: tuple[str, ...] = (
@@ -79,6 +86,7 @@ def run_account_pipeline(
 
     min_delay, max_delay = ctx.action_delay_range
     cleanup_done = False
+    preserve_reg_line = False
 
     try:
         total_steps = len(action_modules)
@@ -136,6 +144,12 @@ def run_account_pipeline(
                 except Exception:
                     pass
         return ctx
+    except XoayExeError as err:
+        # Lỗi cấu hình/hết hạn key Xoay.exe -> giữ nguyên dòng trong reg.txt để bạn sửa key rồi chạy lại.
+        preserve_reg_line = True
+        if ctx.step_recorder is not None:
+            ctx.step_recorder.finish_failure(err)
+        raise
     except Exception as err:
         if ctx.step_recorder is not None:
             ctx.step_recorder.finish_failure(err)
@@ -152,7 +166,7 @@ def run_account_pipeline(
                 cleanup_mod.run(ctx)
             except Exception:
                 pass
-        if ctx.reg_file_path is not None and full_reg_line:
+        if not preserve_reg_line and ctx.reg_file_path is not None and full_reg_line:
             try:
                 remove_first_registration_line(ctx.reg_file_path, full_reg_line)
                 if on_reg_updated is not None:
@@ -164,7 +178,13 @@ def run_account_pipeline(
 def run_batch_pipeline(
     *,
     accounts: list[tuple[str, ...]],
-    proxies: list[ProxyConfig],
+    proxies: list[ProxyConfig] | None = None,
+    proxy_mode: str = "static",
+    xoay_exe_path: Path | str | None = None,
+    xoay_key: str = "",
+    xoay_network: str = DEFAULT_XOAY_NETWORK,
+    xoay_ttl_seconds: int = DEFAULT_XOAY_TTL_SECONDS,
+    xoay_controller: XoayExeController | None = None,
     template_index: str = "0",
     url: str = TIKTOK_SIGNUP_URL,
     timeout: int = 120,
@@ -192,19 +212,39 @@ def run_batch_pipeline(
     relay_factory=None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Option1BatchReport:
-    """Chạy hàng loạt Phương án 1 bằng bộ 10 file hành động tách riêng trong scripts/."""
+    """Chạy hàng loạt Phương án 1 bằng bộ 10 file hành động tách riêng trong scripts/ (hỗ trợ Proxy tĩnh & Xoay.exe)."""
     if not accounts:
         raise MuMuError("Danh sách tài khoản đang trống.")
-    if not proxies:
-        raise MuMuError("Danh sách proxy tĩnh (proxies.txt) đang trống.")
+
+    mode = (proxy_mode or "static").strip().lower()
+    use_xoay = mode == "xoay_exe"
+    static_proxies = list(proxies or [])
+
+    if use_xoay:
+        if not (xoay_key or "").strip():
+            raise MuMuError("Chưa nhập Key cho Proxy Xoay (Xoay.exe).")
+    else:
+        if not static_proxies:
+            raise MuMuError("Danh sách proxy tĩnh (proxies.txt) đang trống.")
 
     ctrl = controller or MuMuController()
     tpl_idx = str(template_index).strip()
     if ctrl.get_vm_info(tpl_idx) is None:
         raise MuMuError(f"Không tìm thấy máy ảo mẫu (Template VM) #{tpl_idx} trong MuMuPlayer.")
 
+    owned_xoay = False
+    active_xoay = xoay_controller
+    if use_xoay and active_xoay is None:
+        active_xoay = XoayExeController(
+            exe_path=xoay_exe_path or DEFAULT_XOAY_EXE_PATH,
+            network=xoay_network,
+            province_index=0,
+            ttl_seconds=xoay_ttl_seconds,
+        )
+        owned_xoay = True
+
     make_relay = relay_factory or (lambda initial: LocalProxyRelay(initial, listen_port=0, always_relay=True))
-    relay = make_relay(proxies[0])
+    relay = make_relay(static_proxies[0] if static_proxies else None)
     relay.start()
 
     results: list[Option1AccountResult] = []
@@ -241,7 +281,7 @@ def run_batch_pipeline(
                 except Exception:
                     pass
 
-            proxy = proxies[(pos - 1) % len(proxies)]
+            proxy = None if use_xoay else static_proxies[(pos - 1) % len(static_proxies)]
             started_at = time.monotonic()
 
             def _prefixed_progress(msg: str, p: int = pos, t: int = total, em: str = row_email):
@@ -258,6 +298,10 @@ def run_batch_pipeline(
                 proxy=proxy,
                 proxy_relay=relay,
                 verify_proxy_ip=verify_proxy_ip,
+                xoay_controller=active_xoay if use_xoay else None,
+                xoay_key=xoay_key.strip() if use_xoay else "",
+                xoay_network=xoay_network,
+                xoay_ttl_seconds=xoay_ttl_seconds,
                 url=url,
                 boot_timeout=timeout,
                 incognito=incognito,
@@ -275,10 +319,17 @@ def run_batch_pipeline(
                 registered_log_path=registered_log_path,
             )
 
-            _prefixed_progress(
-                f"Bắt đầu luồng scripts/ (01 -> 10) với proxy {proxy.display_label} "
-                f"(proxy #{((pos - 1) % len(proxies)) + 1}/{len(proxies)})..."
-            )
+            if use_xoay:
+                _prefixed_progress(
+                    f"Bắt đầu luồng scripts/ (01 -> 10) với Proxy Xoay (Xoay.exe | Mạng {xoay_network}, "
+                    f"Tỉnh 0.Random, sống {xoay_ttl_seconds}s)..."
+                )
+            else:
+                assert proxy is not None
+                _prefixed_progress(
+                    f"Bắt đầu luồng scripts/ (01 -> 10) với proxy {proxy.display_label} "
+                    f"(proxy #{((pos - 1) % len(static_proxies)) + 1}/{len(static_proxies)})..."
+                )
             try:
                 run_account_pipeline(
                     ctx,
@@ -290,10 +341,11 @@ def run_batch_pipeline(
                 )
                 succeeded = bool(ctx.username_submitted or ctx.account_created_without_username)
                 bday_txt = f"{ctx.birthday:%d/%m/%Y}" if ctx.birthday else ""
+                used_proxy_label = ctx.proxy_label or (proxy.display_label if proxy is not None else "")
                 acc_res = Option1AccountResult(
                     index=pos,
                     email=row_email,
-                    proxy_label=proxy.display_label,
+                    proxy_label=used_proxy_label,
                     exit_ip=ctx.exit_ip,
                     vm_index=ctx.vm_index,
                     succeeded=succeeded,
@@ -304,11 +356,15 @@ def run_batch_pipeline(
                     error="" if succeeded else "Chưa hoàn tất bước cuối.",
                     duration_seconds=time.monotonic() - started_at,
                 )
+            except XoayExeError as err:
+                # Lỗi từ Xoay.exe (hết hạn key / không xoay được) -> dừng batch, giữ nguyên các dòng chưa chạy!
+                raise MuMuError(str(err)) from err
             except Exception as err:
+                used_proxy_label = ctx.proxy_label or (proxy.display_label if proxy is not None else "")
                 acc_res = Option1AccountResult(
                     index=pos,
                     email=row_email,
-                    proxy_label=proxy.display_label,
+                    proxy_label=used_proxy_label,
                     exit_ip=ctx.exit_ip,
                     vm_index=ctx.vm_index,
                     succeeded=False,
@@ -336,6 +392,11 @@ def run_batch_pipeline(
             relay.close()
         except Exception:
             pass
+        if owned_xoay and active_xoay is not None:
+            try:
+                active_xoay.close()
+            except Exception:
+                pass
 
     succeeded_count = sum(1 for r in results if r.succeeded)
     failed_count = len(results) - succeeded_count
@@ -355,6 +416,16 @@ def _cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--template", default="0", help="Chỉ số máy ảo mẫu (Template VM) để clone (mặc định: 0).")
     parser.add_argument("--reg", default="reg.txt", help="Đường dẫn file reg.txt (mặc định: reg.txt).")
     parser.add_argument("--proxies", default="proxies.txt", help="Đường dẫn file proxies.txt (mặc định: proxies.txt).")
+    parser.add_argument(
+        "--proxy-mode",
+        choices=("static", "xoay_exe"),
+        default="static",
+        help="Chế độ proxy: static (proxies.txt) hoặc xoay_exe (Xoay.exe).",
+    )
+    parser.add_argument("--xoay-exe", default=str(DEFAULT_XOAY_EXE_PATH), help="Đường dẫn tới file Xoay.exe.")
+    parser.add_argument("--xoay-key", default="", help="Key nhập vào Xoay.exe khi chạy --proxy-mode xoay_exe.")
+    parser.add_argument("--xoay-network", default=DEFAULT_XOAY_NETWORK, help="Nhà mạng trên Xoay.exe (mặc định: FPT).")
+    parser.add_argument("--xoay-ttl", type=int, default=DEFAULT_XOAY_TTL_SECONDS, help="Time Quay trên Xoay.exe tính bằng giây (mặc định: 600 = 10 phút).")
     parser.add_argument("--fail-on-captcha", action="store_true", help="Báo lỗi ngay khi gặp CAPTCHA.")
     parser.add_argument("--otp-screen-timeout", type=float, default=120.0, help="Thời gian chờ màn hình OTP (giây).")
     parser.add_argument("--report-json", help="Lưu báo cáo kết quả dạng JSON.")
@@ -364,10 +435,12 @@ def _cli_main(argv: list[str] | None = None) -> int:
         from excel_tracker import AccountTracker
 
         reg_path = Path(args.reg).resolve()
-        proxies_path = Path(args.proxies).resolve()
-        if not proxies_path.is_file():
-            raise MuMuError(f"Không tìm thấy file proxy tĩnh: {proxies_path}")
-        proxies = parse_proxies_text(proxies_path.read_text(encoding="utf-8-sig"))
+        proxies = []
+        if args.proxy_mode == "static":
+            proxies_path = Path(args.proxies).resolve()
+            if not proxies_path.is_file():
+                raise MuMuError(f"Không tìm thấy file proxy tĩnh: {proxies_path}")
+            proxies = parse_proxies_text(proxies_path.read_text(encoding="utf-8-sig"))
         rows = read_all_registrations(reg_path)
         accounts = [(r.exact_email, r.password, r.clean_line, r.raw_line) for r in rows]
 
@@ -376,6 +449,11 @@ def _cli_main(argv: list[str] | None = None) -> int:
         report = run_batch_pipeline(
             accounts=accounts,
             proxies=proxies,
+            proxy_mode=args.proxy_mode,
+            xoay_exe_path=args.xoay_exe,
+            xoay_key=args.xoay_key,
+            xoay_network=args.xoay_network,
+            xoay_ttl_seconds=args.xoay_ttl,
             template_index=args.template,
             otp_screen_timeout=args.otp_screen_timeout,
             fail_on_captcha=args.fail_on_captcha,
